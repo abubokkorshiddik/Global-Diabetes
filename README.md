@@ -4,7 +4,7 @@ Python code for a country-level panel dataset on diabetes (199 countries, 1990â€
 descriptive statistics, multicollinearity, missing-data audit, ML/DL prediction of prevalence,
 SHAP interpretation, socioeconomic inequality analysis, and forecasting.
 
-> **Data are not included.** Add your own `Diabetes_Dataset.xlsx` (see *Data format*).
+
 
 ## Files (code provided as `.txt`)
 
