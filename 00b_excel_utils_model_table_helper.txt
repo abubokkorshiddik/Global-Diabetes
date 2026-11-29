@@ -1,0 +1,75 @@
+"""Shared helper: formatted model-comparison Excel table (metric with 95% CI)."""
+import openpyxl
+from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
+from openpyxl.utils import get_column_letter
+
+
+def fmt(val, lo, hi, d=3):
+    f = f"{{:.{d}f}}"
+    return f"{f.format(val)} ({f.format(lo)}, {f.format(hi)})"
+
+
+def write_comparison_excel(results, model_order, title, subtitle, note, out_path, last_ml="LightGBM"):
+    """results[name] needs keys: type, {cv,ts}_{rmse,mae,mape} and *_ci tuples."""
+    S = lambda b=False, sz=10, c='000000', i=False: Font(name='Arial', bold=b, size=sz, color=c, italic=i)
+    F = lambda h: PatternFill('solid', start_color=h)
+    CEN = Alignment(horizontal='center', vertical='center', wrap_text=True)
+    LEFT = Alignment(horizontal='left', vertical='center')
+    thin = Side(style='thin', color='BFBFBF')
+    B = Border(left=thin, right=thin, top=thin, bottom=thin)
+    Bmed = Border(left=thin, right=thin, top=thin, bottom=Side(style='medium', color='1F4E79'))
+
+    def ap(cell, font=None, fill=None, align=None, border=None):
+        if font: cell.font = font
+        if fill: cell.fill = fill
+        if align: cell.alignment = align
+        if border: cell.border = border
+
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "Model Comparison"
+
+    ws.merge_cells('A1:H1'); ws['A1'] = title
+    ap(ws['A1'], S(True, 13, 'FFFFFF'), F('1F4E79'), CEN); ws.row_dimensions[1].height = 30
+    ws.merge_cells('A2:H2'); ws['A2'] = subtitle
+    ap(ws['A2'], S(False, 9, 'FFFFFF', True), F('2E75B6'), CEN); ws.row_dimensions[2].height = 20
+
+    ws.merge_cells('A3:B3'); ws.merge_cells('C3:E3'); ws.merge_cells('F3:H3')
+    ws['A3'], ws['C3'], ws['F3'] = 'Model', '5-Fold Cross-Validation (Training Set, OOF predictions)', 'Holdout Test Set (2018–2022)'
+    ap(ws['A3'], S(True, 10, 'FFFFFF'), F('2E75B6'), CEN)
+    ap(ws['C3'], S(True, 10, 'FFFFFF'), F('2E75B6'), CEN)
+    ap(ws['F3'], S(True, 10, 'FFFFFF'), F('375623'), CEN)
+    ws.row_dimensions[3].height = 24
+
+    heads = {'A4': 'Model', 'B4': 'Type', 'C4': 'RMSE (95% CI)', 'D4': 'MAE (95% CI)', 'E4': 'MAPE % (95% CI)',
+             'F4': 'RMSE (95% CI)', 'G4': 'MAE (95% CI)', 'H4': 'MAPE % (95% CI)'}
+    for addr, lbl in heads.items():
+        ws[addr] = lbl
+        ap(ws[addr], S(True, 10, 'FFFFFF'), F('2E75B6' if addr[0] in 'ABCDE' else '538135'), CEN, B)
+    ws.row_dimensions[4].height = 22
+
+    best = min(results, key=lambda n: results[n]['ts_rmse'])
+    row = 5
+    for i, name in enumerate(model_order):
+        r = results[name]
+        bg = F('DDEBF7') if name == best else (F('F2F7FC') if i % 2 else F('FFFFFF'))
+        fnt = S(True, 10, '1F3864') if name == best else S()
+        bdr = Bmed if name == last_ml else B
+        vals = [name, r['type'],
+                fmt(r['cv_rmse'], *r['cv_rmse_ci']), fmt(r['cv_mae'], *r['cv_mae_ci']), fmt(r['cv_mape'], *r['cv_mape_ci'], d=2),
+                fmt(r['ts_rmse'], *r['ts_rmse_ci']), fmt(r['ts_mae'], *r['ts_mae_ci']), fmt(r['ts_mape'], *r['ts_mape_ci'], d=2)]
+        for j, v in enumerate(vals, 1):
+            ap(ws.cell(row, j, v), fnt, bg, LEFT if j == 1 else CEN, bdr)
+        ws.row_dimensions[row].height = 18
+        row += 1
+
+    row += 1
+    ws.merge_cells(f'A{row}:H{row}'); ws[f'A{row}'] = note
+    ap(ws[f'A{row}'], S(False, 8, '595959', True), None, Alignment(horizontal='left', vertical='center', wrap_text=True))
+    ws.row_dimensions[row].height = 60
+    for i, w in enumerate([20, 8, 28, 28, 28, 28, 28, 28], 1):
+        ws.column_dimensions[get_column_letter(i)].width = w
+    ws.freeze_panes = 'C5'
+    wb.save(out_path)
+    print("Saved:", out_path)
+    return best

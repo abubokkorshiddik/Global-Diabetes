@@ -1,0 +1,147 @@
+"""Model comparison v1 - row-wise inputs. ML: XGBoost, RF, LightGBM. DL: MLP, 1D-CNN, LSTM.
+Temporal split (train 1990-2017, test 2018-2022); 5-fold CV on train; bootstrap 95% CIs."""
+import warnings
+import numpy as np
+import pandas as pd
+import tensorflow as tf
+from tensorflow import keras
+from tensorflow.keras import layers
+from xgboost import XGBRegressor
+from lightgbm import LGBMRegressor
+from sklearn.ensemble import RandomForestRegressor
+from sklearn.model_selection import KFold
+from sklearn.preprocessing import StandardScaler
+from sklearn.metrics import mean_squared_error, mean_absolute_error
+from config import load_data, OUT_DIR, TARGET, PREDICTORS, YEAR_COL, TRAIN_END, TEST_START
+from excel_utils import write_comparison_excel
+
+warnings.filterwarnings('ignore')
+tf.random.set_seed(42); np.random.seed(42)
+
+df = load_data()
+X_all, y_all = df[PREDICTORS].copy(), df[TARGET].copy()
+year_all = df[YEAR_COL]
+m = y_all.notna()
+X_all, y_all, year_all = X_all[m].reset_index(drop=True), y_all[m].reset_index(drop=True), year_all[m].reset_index(drop=True)
+X_all = X_all.fillna(X_all.median())
+
+tr, ts = year_all <= TRAIN_END, year_all >= TEST_START
+X_train, X_test = X_all[tr].reset_index(drop=True), X_all[ts].reset_index(drop=True)
+y_train, y_test = y_all[tr].reset_index(drop=True), y_all[ts].reset_index(drop=True)
+print(f"Train: {len(X_train)} | Test: {len(X_test)}")
+
+scaler_X, scaler_y = StandardScaler(), StandardScaler()
+X_train_sc = scaler_X.fit_transform(X_train); X_test_sc = scaler_X.transform(X_test)
+y_train_sc = scaler_y.fit_transform(y_train.values.reshape(-1, 1)).ravel()
+
+
+def mape(y_true, y_pred):
+    k = y_true != 0
+    return np.mean(np.abs((y_true[k] - y_pred[k]) / y_true[k])) * 100
+
+
+def compute_metrics(y_true, y_pred):
+    y_true, y_pred = np.array(y_true), np.array(y_pred)
+    return np.sqrt(mean_squared_error(y_true, y_pred)), mean_absolute_error(y_true, y_pred), mape(y_true, y_pred)
+
+
+def bootstrap_ci(y_true, y_pred, n_boot=1000):
+    y_true, y_pred = np.array(y_true), np.array(y_pred)
+    n, b = len(y_true), {'RMSE': [], 'MAE': [], 'MAPE': []}
+    for _ in range(n_boot):
+        i = np.random.choice(n, n, replace=True)
+        r, a, p = compute_metrics(y_true[i], y_pred[i])
+        b['RMSE'].append(r); b['MAE'].append(a); b['MAPE'].append(p)
+    return {k: (np.percentile(v, 2.5), np.percentile(v, 97.5)) for k, v in b.items()}
+
+
+ml_models = {
+    'XGBoost': XGBRegressor(n_estimators=500, learning_rate=0.05, max_depth=6, subsample=0.8, colsample_bytree=0.8,
+                            min_child_weight=3, reg_alpha=0.1, reg_lambda=1.0, random_state=42, verbosity=0, n_jobs=1),
+    'Random Forest': RandomForestRegressor(n_estimators=500, max_depth=10, min_samples_leaf=5, max_features='sqrt',
+                                           random_state=42, n_jobs=1),
+    'LightGBM': LGBMRegressor(n_estimators=500, learning_rate=0.05, max_depth=6, subsample=0.8, colsample_bytree=0.8,
+                              min_child_samples=10, reg_alpha=0.1, reg_lambda=1.0, random_state=42, verbose=-1, n_jobs=1),
+}
+n_features = X_train_sc.shape[1]
+
+
+def _compile(m):
+    m.compile(optimizer=keras.optimizers.Adam(0.001), loss='mse'); return m
+
+
+def build_mlp():
+    return _compile(keras.Sequential([layers.Input(shape=(n_features,)), layers.Dense(128, activation='relu'),
+        layers.Dropout(0.2), layers.Dense(64, activation='relu'), layers.Dropout(0.2),
+        layers.Dense(32, activation='relu'), layers.Dense(1)]))
+
+
+def build_cnn():
+    return _compile(keras.Sequential([layers.Input(shape=(n_features, 1)),
+        layers.Conv1D(64, 3, activation='relu', padding='same'), layers.MaxPooling1D(2),
+        layers.Conv1D(32, 3, activation='relu', padding='same'), layers.GlobalAveragePooling1D(),
+        layers.Dense(64, activation='relu'), layers.Dropout(0.2), layers.Dense(1)]))
+
+
+def build_lstm():
+    return _compile(keras.Sequential([layers.Input(shape=(n_features, 1)), layers.LSTM(64, return_sequences=True),
+        layers.Dropout(0.2), layers.LSTM(32), layers.Dense(32, activation='relu'), layers.Dense(1)]))
+
+
+dl_builders = {'MLP': build_mlp, 'CNN': build_cnn, 'LSTM': build_lstm}
+
+kf = KFold(n_splits=5, shuffle=True, random_state=42)
+results = {}
+
+
+def pack(kind, cv, cv_ci, ts_, ts_ci):
+    return {'type': kind,
+            'cv_rmse': cv[0], 'cv_rmse_ci': cv_ci['RMSE'], 'cv_mae': cv[1], 'cv_mae_ci': cv_ci['MAE'],
+            'cv_mape': cv[2], 'cv_mape_ci': cv_ci['MAPE'],
+            'ts_rmse': ts_[0], 'ts_rmse_ci': ts_ci['RMSE'], 'ts_mae': ts_[1], 'ts_mae_ci': ts_ci['MAE'],
+            'ts_mape': ts_[2], 'ts_mape_ci': ts_ci['MAPE']}
+
+
+for name, model in ml_models.items():
+    print("ML:", name)
+    oof = np.zeros(len(y_train))
+    for tr_i, va_i in kf.split(X_train):
+        model.fit(X_train.iloc[tr_i], y_train.iloc[tr_i])
+        oof[va_i] = model.predict(X_train.iloc[va_i])
+    model.fit(X_train, y_train)
+    pred = model.predict(X_test)
+    results[name] = pack('ML', compute_metrics(y_train.values, oof), bootstrap_ci(y_train.values, oof),
+                         compute_metrics(y_test.values, pred), bootstrap_ci(y_test.values, pred))
+
+for name, builder in dl_builders.items():
+    print("DL:", name)
+    seq = name in ('CNN', 'LSTM')
+    Xtr = X_train_sc[:, :, None] if seq else X_train_sc
+    Xte = X_test_sc[:, :, None] if seq else X_test_sc
+    oof_sc = np.zeros(len(y_train_sc))
+    for fold, (tr_i, va_i) in enumerate(kf.split(Xtr)):
+        tf.random.set_seed(fold)
+        mdl = builder()
+        mdl.fit(Xtr[tr_i], y_train_sc[tr_i], validation_data=(Xtr[va_i], y_train_sc[va_i]), epochs=200, batch_size=64,
+                callbacks=[keras.callbacks.EarlyStopping(patience=10, restore_best_weights=True)], verbose=0)
+        oof_sc[va_i] = mdl.predict(Xtr[va_i], verbose=0).ravel()
+    oof = scaler_y.inverse_transform(oof_sc.reshape(-1, 1)).ravel()
+    tf.random.set_seed(42)
+    final = builder()
+    final.fit(Xtr, y_train_sc, epochs=300, batch_size=64, validation_split=0.1, verbose=0,
+              callbacks=[keras.callbacks.EarlyStopping(patience=10, restore_best_weights=True)])
+    pred = scaler_y.inverse_transform(final.predict(Xte, verbose=0).reshape(-1, 1)).ravel()
+    results[name] = pack('DL', compute_metrics(y_train.values, oof), bootstrap_ci(y_train.values, oof),
+                         compute_metrics(y_test.values, pred), bootstrap_ci(y_test.values, pred))
+
+order = ['XGBoost', 'Random Forest', 'LightGBM', 'MLP', 'CNN', 'LSTM']
+best = write_comparison_excel(
+    results, order,
+    title='Model Performance Comparison — Temporal Validation (Train: 1990–2017 | Test: 2018–2022)',
+    subtitle='5-Fold CV on training set | Holdout test set | Values: Metric (95% CI, bootstrap n=1000)',
+    note='ML: XGBoost, Random Forest, LightGBM. DL: MLP, 1D-CNN, LSTM. Bold row = best test RMSE. '
+         'RMSE = root mean squared error; MAE = mean absolute error; MAPE = mean absolute percentage error.',
+    out_path=OUT_DIR / "Model_Comparison_Table.xlsx")
+for n in order:
+    r = results[n]
+    print(f"{n:15s} [{r['type']}] CV-RMSE={r['cv_rmse']:.3f} Test-RMSE={r['ts_rmse']:.3f}{'  <- BEST' if n == best else ''}")

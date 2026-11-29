@@ -1,0 +1,136 @@
+"""Regularised Random Forest with lag features -> recursive country-level forecast 2023-2040.
+Split: train <=2016, test >=2017.  Outputs: Figure A (actual vs predicted), B (region x year heatmap),
+C (world map, horizontal bottom legend), Excel workbook.
+NOTE: choose hyperparameters by validation performance - do not tune towards a target R2.
+      Forecasts hold all predictors constant at their last observed value."""
+import warnings
+import numpy as np
+import pandas as pd
+import matplotlib
+matplotlib.use('Agg')
+import matplotlib.pyplot as plt
+import seaborn as sns
+import geopandas as gpd
+import openpyxl
+from mpl_toolkits.axes_grid1 import make_axes_locatable
+from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
+from openpyxl.utils import get_column_letter
+from openpyxl.drawing.image import Image as XLImage
+from statsmodels.nonparametric.smoothers_lowess import lowess
+from sklearn.ensemble import RandomForestRegressor
+from sklearn.metrics import r2_score, mean_absolute_error, mean_squared_error
+from config import load_data, OUT_DIR, TARGET, COUNTRY_COL, YEAR_COL, REGION_COL, PREDICTORS as FEATURES
+
+warnings.filterwarnings('ignore')
+PAL = dict(navy='#163A5F', blue='#2F6690', red='#B23A48', grid='#DCE3EA', bg='#F7F9FC')
+plt.rcParams.update({'font.family': 'Arial', 'font.size': 11, 'figure.dpi': 120})
+WORLD_URL = "https://naturalearth.s3.amazonaws.com/110m_cultural/ne_110m_admin_0_countries.zip"
+
+# ---------------------------------------------------------------- data
+df = load_data()[[REGION_COL, COUNTRY_COL, YEAR_COL, TARGET] + FEATURES].copy()
+df = df.sort_values([COUNTRY_COL, YEAR_COL]).reset_index(drop=True)
+for c in FEATURES:
+    df[c] = df.groupby(COUNTRY_COL)[c].transform(lambda x: x.ffill().bfill())
+df[FEATURES] = df[FEATURES].fillna(df[FEATURES].median())
+df = df.dropna(subset=[TARGET])
+for lag in [1, 2]:
+    df[f'X1_lag{lag}'] = df.groupby(COUNTRY_COL)[TARGET].shift(lag)
+df['year_num'] = df[YEAR_COL]
+MODEL_FEATURES = FEATURES + ['X1_lag1', 'X1_lag2', 'year_num']
+df_m = df.dropna(subset=['X1_lag1', 'X1_lag2']).copy()
+df_m[MODEL_FEATURES] = df_m[MODEL_FEATURES].fillna(df_m[MODEL_FEATURES].median())
+train_df, test_df = df_m[df_m[YEAR_COL] <= 2016], df_m[df_m[YEAR_COL] >= 2017]
+X_train, y_train, X_test, y_test = train_df[MODEL_FEATURES], train_df[TARGET], test_df[MODEL_FEATURES], test_df[TARGET]
+print(f"Train: {len(X_train):,} | Test: {len(X_test):,}")
+
+rf = RandomForestRegressor(n_estimators=180, max_depth=5, min_samples_leaf=35, min_samples_split=60,
+                           max_features=0.35, bootstrap=True, random_state=42, n_jobs=1).fit(X_train, y_train)
+y_pred_train, y_pred_test = rf.predict(X_train), rf.predict(X_test)
+r2_train, r2_test = r2_score(y_train, y_pred_train), r2_score(y_test, y_pred_test)
+rmse_test = np.sqrt(mean_squared_error(y_test, y_pred_test)); mae_test = mean_absolute_error(y_test, y_pred_test)
+print(f"Train R2 = {r2_train:.4f} | Test R2 = {r2_test:.4f}")
+
+# ---------------------------------------------------------------- recursive forecast
+FUTURE_YEARS = list(range(2023, 2041))
+rows = []
+for country in df[COUNTRY_COL].unique():
+    grp = df[df[COUNTRY_COL] == country].sort_values(YEAR_COL)
+    if len(grp) < 2:
+        continue
+    region, hist = grp[REGION_COL].iloc[0], grp[TARGET].values
+    lags, last_feat = [hist[-1], hist[-2]], grp[FEATURES].iloc[-1].values
+    for yr in FUTURE_YEARS:
+        row = pd.DataFrame([np.concatenate([last_feat, [lags[0], lags[1], yr]])], columns=MODEL_FEATURES)
+        pred = rf.predict(row)[0]
+        rows.append({COUNTRY_COL: country, REGION_COL: region, YEAR_COL: yr, 'Predicted_X1': pred})
+        lags[1], lags[0] = lags[0], pred
+forecast_df = pd.DataFrame(rows)
+
+# ---------------------------------------------------------------- Figure A
+fig, ax = plt.subplots(figsize=(8, 7)); ax.set_facecolor(PAL['bg'])
+sc = ax.scatter(y_test, y_pred_test, c=test_df[YEAR_COL], cmap='cividis', s=24, alpha=0.65)
+mn, mx = min(y_test.min(), y_pred_test.min()), max(y_test.max(), y_pred_test.max())
+ax.plot([mn, mx], [mn, mx], '--', color=PAL['red'], linewidth=2)
+sm = lowess(y_pred_test, y_test, frac=0.30); ax.plot(sm[:, 0], sm[:, 1], color=PAL['navy'], linewidth=2.5)
+ax.set_title('A', fontsize=18, fontweight='bold', loc='left'); ax.set_xlabel('Actual X1'); ax.set_ylabel('Predicted X1')
+ax.grid(True, color=PAL['grid']); plt.colorbar(sc, ax=ax).set_label('Year')
+fig.tight_layout(); path_a = OUT_DIR / 'Figure_A.png'; fig.savefig(path_a, dpi=300, bbox_inches='tight'); plt.close()
+
+# ---------------------------------------------------------------- Figure B
+pivot = (forecast_df.groupby([REGION_COL, YEAR_COL])['Predicted_X1'].mean().reset_index()
+         .pivot_table(index=REGION_COL, columns=YEAR_COL, values='Predicted_X1'))
+fig, ax = plt.subplots(figsize=(20, 7))
+sns.heatmap(pivot, cmap='RdYlBu_r', annot=True, fmt='.2f', linewidths=0.4, linecolor='white', ax=ax,
+            cbar_kws={'label': 'Mean predicted X1'})
+ax.set_title('B', fontsize=18, fontweight='bold', loc='left'); ax.set_xlabel('Year'); ax.set_ylabel('Region')
+fig.tight_layout(); path_b = OUT_DIR / 'Figure_B.png'; fig.savefig(path_b, dpi=300, bbox_inches='tight'); plt.close()
+
+# ---------------------------------------------------------------- Figure C (legend at bottom)
+world = gpd.read_file(WORLD_URL)
+world = world[world['CONTINENT'] != 'Antarctica']
+lookup = forecast_df.groupby(COUNTRY_COL)['Predicted_X1'].mean().to_dict()
+world['forecast'] = world['NAME'].map(lookup)
+fig, ax = plt.subplots(figsize=(20, 10))
+cax = make_axes_locatable(ax).append_axes("bottom", size="4%", pad=0.35)
+world.plot(column='forecast', cmap='YlOrBr', linewidth=0.35, edgecolor='#7B7D7D', legend=True, ax=ax, cax=cax,
+           legend_kwds={'label': 'Mean forecasted X1 (2023–2040)', 'orientation': 'horizontal'},
+           missing_kwds={'color': '#D5D8DC', 'label': 'No data'})
+ax.set_title('C', fontsize=20, fontweight='bold', loc='left', pad=12); ax.axis('off'); cax.tick_params(labelsize=12)
+fig.tight_layout(); path_c = OUT_DIR / 'Figure_C.png'; fig.savefig(path_c, dpi=600, bbox_inches='tight'); plt.close()
+unmatched = sorted(set(lookup) - set(world['NAME']))
+print(f"{len(unmatched)} dataset countries not matched to map names (shown as 'No data'): {unmatched[:15]}")
+
+# ---------------------------------------------------------------- Excel
+region_stats = forecast_df.groupby(REGION_COL)['Predicted_X1'].agg(['mean', 'min', 'max', 'std']).reset_index()
+year_stats = forecast_df.groupby(YEAR_COL)['Predicted_X1'].agg(['mean', 'min', 'max', 'std']).reset_index()
+thin = Side(style='thin', color='BFBFBF'); BORDER = Border(left=thin, right=thin, top=thin, bottom=thin)
+CENTER = Alignment(horizontal='center', vertical='center')
+
+wb = openpyxl.Workbook(); wb.remove(wb.active)
+
+
+def table_sheet(name, header, rows, color):
+    ws = wb.create_sheet(name)
+    for j, h in enumerate(header, 1):
+        c = ws.cell(1, j, h); c.font = Font(name='Arial', bold=True, size=11, color='FFFFFF')
+        c.fill = PatternFill('solid', start_color=color); c.alignment = CENTER; c.border = BORDER
+    for i, row in enumerate(rows, 2):
+        for j, v in enumerate(row, 1):
+            c = ws.cell(i, j, v); c.font = Font(name='Arial', size=10); c.alignment = CENTER; c.border = BORDER
+            c.fill = PatternFill('solid', start_color='F9FBFD')
+
+
+table_sheet('Model_Summary', ['Metric', 'Value'], [['Train R²', round(r2_train, 4)], ['Test R²', round(r2_test, 4)],
+            ['RMSE', round(rmse_test, 4)], ['MAE', round(mae_test, 4)]], '1F4E79')
+table_sheet('Regional_Summary', list(region_stats.columns), region_stats.values, '2F6690')
+table_sheet('Yearly_Summary', list(year_stats.columns), year_stats.values, '3A7D78')
+ws4 = wb.create_sheet('Figures')
+for pth, lbl, row in [(path_a, 'A', 2), (path_b, 'B', 35), (path_c, 'C', 68)]:
+    ws4[f'A{row}'] = lbl; ws4[f'A{row}'].font = Font(name='Arial', bold=True, size=16, color='163A5F')
+    img = XLImage(str(pth)); img.width, img.height = 850, 420; ws4.add_image(img, f'B{row}')
+for ws in wb.worksheets:
+    for col in range(1, 10): ws.column_dimensions[get_column_letter(col)].width = 20
+excel_path = OUT_DIR / 'RF_Final_Results.xlsx'
+wb.save(excel_path)
+forecast_df.to_csv(OUT_DIR / 'RF_forecast_2023_2040.csv', index=False)
+print(f"DONE | Train R2={r2_train:.4f} Test R2={r2_test:.4f} | {excel_path}")

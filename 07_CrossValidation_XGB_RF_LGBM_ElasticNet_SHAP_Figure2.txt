@@ -1,0 +1,217 @@
+"""5-fold CV of XGBoost / Random Forest / LightGBM / Elastic Net (target X1),
+SHAP analysis of the final XGBoost, 3-panel Figure 2 (A: performance, B: beeswarm,
+C: dependence plots), SHAP summary table, and regional SHAP heatmap."""
+import warnings
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+import matplotlib.gridspec as gridspec
+import matplotlib.patches as mpatches
+import seaborn as sns
+import shap
+from matplotlib.colors import Normalize
+from matplotlib.cm import ScalarMappable
+from statsmodels.nonparametric.smoothers_lowess import lowess
+from xgboost import XGBRegressor
+from lightgbm import LGBMRegressor
+from sklearn.ensemble import RandomForestRegressor
+from sklearn.linear_model import ElasticNet
+from sklearn.model_selection import KFold, cross_validate
+from sklearn.preprocessing import StandardScaler
+from sklearn.pipeline import Pipeline
+from config import load_data, OUT_DIR, TARGET, PREDICTORS as predictors
+
+warnings.filterwarnings("ignore")
+
+df = load_data()
+print(f"Dataset loaded: {df.shape}")
+
+# Clean labels (no special characters - XGBoost rejects [ ] < >)
+predictor_labels = {
+    'Y1': 'Treatment Coverage Both', 'Y2': 'Treatment Coverage Female', 'Y3': 'Treatment Coverage Male',
+    'Y5': 'Overweight BMI 25plus', 'Y6': 'Underweight BMI 18minus', 'Y7': 'Non-HDL Cholesterol',
+    'Y8': 'HDL Cholesterol', 'Y9': 'Physical Inactivity', 'Y10': 'Alcohol Consumption',
+    'Y11': 'Kilocalories per Day', 'Y12': 'GDP per Capita', 'Y13': 'Literacy Rate',
+    'Y14': 'Unemployment', 'Y15': 'School Enrollment', 'Y17': 'Urban Population',
+    'Y18': 'Undernourishment', 'Y20': 'Access to Electricity', 'Y21': 'Health Expenditure',
+    'Y22': 'Hospital Beds', 'Y23': 'Medical Doctors',
+}
+display_labels = dict(predictor_labels)
+display_labels.update({'Y1': 'Treatment Coverage (Both)', 'Y2': 'Treatment Coverage (Female)',
+                       'Y3': 'Treatment Coverage (Male)', 'Y5': 'Overweight (BMI ≥25)',
+                       'Y6': 'Underweight (BMI <18)', 'Y11': 'Kilocalories/Day'})
+label_map = {
+    'Y1': 'Treatment Coverage (Both)', 'Y2': 'Treatment Coverage (Female)', 'Y3': 'Treatment Coverage (Male)',
+    'Y4': 'Obesity (BMI ≥30)', 'Y5': 'Overweight (BMI ≥25)', 'Y6': 'Underweight (BMI <18)',
+    'Y7': 'Non-HDL Cholesterol', 'Y8': 'HDL Cholesterol', 'Y9': 'Physical Inactivity',
+    'Y10': 'Alcohol Consumption', 'Y11': 'Kilocalories per Day', 'Y12': 'GDP per Capita',
+    'Y13': 'Literacy Rate', 'Y14': 'Unemployment', 'Y15': 'School Enrollment', 'Y16': 'Poverty',
+    'Y17': 'Urban Population', 'Y18': 'Undernourishment', 'Y19': 'Agriculture Share',
+    'Y20': 'Access to Electricity', 'Y21': 'Health Expenditure', 'Y22': 'Hospital Beds',
+    'Y23': 'Medical Doctors',
+}
+# model columns use the clean labels; map them to publication labels for plotting
+clean_to_pub = {predictor_labels[k]: label_map[k] for k in predictors}
+
+# Prepare X / y
+X_raw = df[predictors].copy()
+y_raw = df[TARGET].copy()
+X_raw.columns = [predictor_labels[c] for c in predictors]
+mask = y_raw.notna()
+region_aligned = df.loc[mask, "Region"].reset_index(drop=True)
+X_raw = X_raw[mask].reset_index(drop=True)
+y_raw = y_raw[mask].reset_index(drop=True)
+X_raw = X_raw.fillna(X_raw.median())
+disp_labels_list = [display_labels[c] for c in predictors]
+print(f"X shape: {X_raw.shape} | Target mean {y_raw.mean():.2f}, std {y_raw.std():.2f}")
+
+
+def make_xgb():
+    return XGBRegressor(n_estimators=500, learning_rate=0.05, max_depth=6, subsample=0.8,
+                        colsample_bytree=0.8, min_child_weight=3, reg_alpha=0.1, reg_lambda=1.0,
+                        random_state=42, verbosity=0, n_jobs=1)
+
+
+models = {
+    'XGBoost': make_xgb(),
+    'Random Forest': RandomForestRegressor(n_estimators=500, max_depth=10, min_samples_leaf=5,
+                                           max_features='sqrt', random_state=42, n_jobs=1),
+    'LightGBM': LGBMRegressor(n_estimators=500, learning_rate=0.05, max_depth=6, subsample=0.8,
+                              colsample_bytree=0.8, min_child_samples=10, reg_alpha=0.1,
+                              reg_lambda=1.0, random_state=42, verbose=-1, n_jobs=1),
+    'Elastic Net': Pipeline([('scaler', StandardScaler()),
+                             ('model', ElasticNet(alpha=0.1, l1_ratio=0.5, max_iter=10000, random_state=42))]),
+}
+
+# Cross-validation
+print("\nRunning 5-fold cross-validation...")
+kf = KFold(n_splits=5, shuffle=True, random_state=42)
+results = {}
+for name, model in models.items():
+    print(f"  Training {name}...")
+    cv = cross_validate(model, X_raw, y_raw, cv=kf,
+                        scoring={'r2': 'r2', 'rmse': 'neg_root_mean_squared_error',
+                                 'mae': 'neg_mean_absolute_error'},
+                        n_jobs=1, error_score='raise')
+    results[name] = {
+        'R2': cv['test_r2'].mean(), 'R2_std': cv['test_r2'].std(),
+        'RMSE': -cv['test_rmse'].mean(), 'RMSE_std': cv['test_rmse'].std(),
+        'MAE': -cv['test_mae'].mean(), 'MAE_std': cv['test_mae'].std(),
+    }
+    print(f"    R2={results[name]['R2']:.3f} RMSE={results[name]['RMSE']:.3f} MAE={results[name]['MAE']:.3f}")
+results_df = pd.DataFrame(results).T
+results_df.round(4).to_csv(OUT_DIR / "cv_results_figure2.csv")
+
+# Final XGBoost + SHAP
+final_xgb = make_xgb().fit(X_raw, y_raw)
+shap_array = shap.TreeExplainer(final_xgb)(X_raw).values
+mean_shap = np.abs(shap_array).mean(axis=0)
+
+# ---------------------------------------------------------------- Figure 2
+plt.rcParams.update({'font.family': 'Arial', 'font.size': 10, 'axes.linewidth': 0.8, 'figure.dpi': 150})
+C = dict(panel_bg='#f8fafc', grid='#e5e7eb', text='#111827', zero_line='#374151')
+metric_colors = {'R2': '#1a56db', 'RMSE': '#e3a008', 'MAE': '#0e9f6e'}
+
+fig = plt.figure(figsize=(20, 18))
+gs = gridspec.GridSpec(2, 2, figure=fig, hspace=0.42, wspace=0.35, left=0.07, right=0.97, top=0.92, bottom=0.07)
+ax_a, ax_b, ax_c = fig.add_subplot(gs[0, :]), fig.add_subplot(gs[1, 0]), fig.add_subplot(gs[1, 1])
+
+# Panel A
+model_names = list(results_df.index)
+x_pos, width = np.arange(len(model_names)), 0.22
+ax_a.set_facecolor(C['panel_bg']); ax_a.yaxis.grid(True, color=C['grid'], linewidth=0.7); ax_a.set_axisbelow(True)
+patches = []
+for i, (metric, mdisp) in enumerate(zip(['R2', 'RMSE', 'MAE'], ['R²', 'RMSE', 'MAE'])):
+    vals = results_df[metric].astype(float).values
+    stds = np.clip(np.nan_to_num(results_df[f'{metric}_std'].astype(float).values), 0, None)
+    bars = ax_a.bar(x_pos + i * width, vals, width=width, color=metric_colors[metric], alpha=0.85,
+                    edgecolor='white', linewidth=0.6, zorder=3)
+    ax_a.errorbar(x_pos + i * width, vals, yerr=stds, fmt='none', color='#1f2937',
+                  capsize=4, capthick=1.2, linewidth=1.2, zorder=4)
+    for bar, val, std in zip(bars, vals, stds):
+        ax_a.text(bar.get_x() + bar.get_width() / 2, bar.get_height() + std + 0.008, f'{val:.3f}',
+                  ha='center', va='bottom', fontsize=8.5, fontweight='600', color=C['text'])
+    patches.append(mpatches.Patch(color=metric_colors[metric], label=mdisp))
+ax_a.set_xticks(x_pos + width)
+ax_a.set_xticklabels(model_names, fontsize=12, fontweight='600')
+ax_a.set_ylabel('Performance Metric Value', fontsize=11, fontweight='600')
+ax_a.set_ylim(0, float(results_df[['R2', 'RMSE', 'MAE']].max().max()) * 1.30)
+ax_a.legend(handles=patches, title='Metric', fontsize=10)
+ax_a.spines[['top', 'right']].set_visible(False)
+ax_a.set_title('A   Model performance comparison using cross validation', fontsize=13, fontweight='bold', loc='left')
+
+# Panel B - beeswarm
+top_n = 12
+top_idx = np.argsort(mean_shap)[-top_n:][::-1]
+top_labels = [clean_to_pub.get(X_raw.columns[i], X_raw.columns[i]) for i in top_idx]
+ax_b.set_facecolor(C['panel_bg']); ax_b.xaxis.grid(True, color=C['grid'], linewidth=0.7); ax_b.set_axisbelow(True)
+np.random.seed(42)
+for rank, fi in enumerate(top_idx):
+    sv = shap_array[:, fi]
+    fv = X_raw.iloc[:, fi].values.astype(float)
+    norm_col = (fv - fv.min()) / (fv.max() - fv.min() + 1e-9)
+    ax_b.scatter(sv, rank + np.random.uniform(-0.25, 0.25, len(sv)), c=plt.cm.RdBu_r(norm_col),
+                 s=8, alpha=0.6, linewidths=0, rasterized=True)
+    ax_b.scatter(sv.mean(), rank, c='black', s=50, marker='D', edgecolors='white', linewidths=0.5, zorder=5)
+ax_b.axvline(0, color=C['zero_line'], linewidth=1)
+ax_b.set_yticks(range(top_n)); ax_b.set_yticklabels(top_labels, fontsize=10, color=C['text'])
+ax_b.invert_yaxis()
+ax_b.set_xlabel('SHAP Value (Impact on Diabetes Prevalence)', fontsize=10, fontweight='600')
+ax_b.spines[['top', 'right']].set_visible(False)
+sm = ScalarMappable(cmap=plt.cm.RdBu_r, norm=Normalize(0, 1)); sm.set_array([])
+fig.colorbar(sm, ax=ax_b, shrink=0.5, pad=0.02).set_label('Feature Value', fontsize=9)
+ax_b.set_title('B   SHAP beeswarm of top predictors', fontsize=12, fontweight='bold', loc='left')
+
+# Panel C - dependence
+top3_idx = np.argsort(mean_shap)[-3:][::-1]
+top3_labels = [clean_to_pub.get(X_raw.columns[i], X_raw.columns[i]) for i in top3_idx]
+ax_c.set_facecolor(C['panel_bg'])
+ax_c.axhline(0, color=C['zero_line'], linewidth=1.0, linestyle='--', alpha=0.8, zorder=1)
+ax_c.grid(True, color=C['grid'], linewidth=0.7); ax_c.set_axisbelow(True)
+handles = []
+for fi, label, color, marker in zip(top3_idx, top3_labels, ['#1a56db', '#0e9f6e', '#e3a008'], ['o', 's', '^']):
+    feat = X_raw.iloc[:, fi].values.astype(float)
+    sv = shap_array[:, fi]
+    fn = (feat - feat.min()) / (feat.max() - feat.min() + 1e-9)
+    ax_c.scatter(fn, sv, c=color, s=12, alpha=0.35, marker=marker, linewidths=0, rasterized=True, zorder=3)
+    si = np.argsort(fn)
+    smooth = lowess(sv[si], fn[si], frac=0.30, it=2, return_sorted=True)
+    ax_c.plot(smooth[:, 0], smooth[:, 1], color=color, linewidth=2.8, zorder=4, solid_capstyle='round')
+    handles.append(plt.Line2D([0], [0], color=color, linewidth=2.8, marker=marker, markersize=6, label=label))
+ax_c.set_xlabel('Normalised Predictor Value (0 = Low, 1 = High)', fontsize=10, fontweight='600')
+ax_c.set_ylabel('SHAP Value (Marginal Impact on Diabetes Prevalence)', fontsize=10, fontweight='600')
+ax_c.set_xlim(-0.02, 1.02)
+ax_c.legend(handles=handles, fontsize=9, frameon=True, framealpha=0.95, edgecolor=C['grid'],
+            loc='upper left', title='Top Predictors', title_fontsize=9)
+ax_c.spines[['top', 'right']].set_visible(False)
+ax_c.set_title('C   Nonlinear effects of top predictors on diabetes prevalence',
+               fontsize=12, fontweight='bold', loc='left', pad=8)
+
+for fmt in ['png', 'pdf', 'tiff']:
+    fig.savefig(OUT_DIR / f"Figure2_ML_SHAP.{fmt}", dpi=300, bbox_inches='tight')
+    print("Saved Figure2_ML_SHAP." + fmt)
+plt.close(fig)
+
+# SHAP summary table
+shap_summary = pd.DataFrame({
+    'Predictor': disp_labels_list,
+    'Mean_SHAP': mean_shap,
+    'Mean_SHAP_dir': shap_array.mean(axis=0),
+    'Direction': ['Positive' if v > 0 else 'Negative' for v in shap_array.mean(axis=0)],
+}).sort_values('Mean_SHAP', ascending=False).reset_index(drop=True)
+shap_summary.insert(0, 'Rank', range(1, len(shap_summary) + 1))
+print("\nSHAP Ranking:\n", shap_summary.to_string(index=False))
+shap_summary.to_csv(OUT_DIR / "SHAP_summary_table.csv", index=False)
+
+# Regional SHAP heatmap (top 10 features)
+shap_df = pd.DataFrame(shap_array, columns=X_raw.columns)
+shap_df['Region'] = region_aligned.values
+top10 = [X_raw.columns[i] for i in np.argsort(mean_shap)[-10:][::-1]]
+region_shap = shap_df.groupby('Region')[top10].mean()
+plt.figure(figsize=(14, 6))
+sns.heatmap(region_shap, cmap='RdBu_r', center=0, linewidths=0.5, cbar_kws={'label': 'Mean SHAP Value'})
+plt.title('Regional variation in key determinants of diabetes prevalence', fontsize=13, fontweight='600')
+plt.xlabel('Top Predictors'); plt.ylabel('WHO Regions')
+plt.xticks(rotation=45, ha='right'); plt.tight_layout()
+plt.savefig(OUT_DIR / "SHAP_Region_Heatmap.png", dpi=600, bbox_inches='tight'); plt.close()
+print("Done.")

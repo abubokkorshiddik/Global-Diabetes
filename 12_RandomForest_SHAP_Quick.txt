@@ -1,0 +1,75 @@
+"""Random Forest + SHAP (quick version). Train <=2017, SHAP on test 2018-2022.
+Outputs: Excel (Top10, Groups, Region) and 4 figures (top-10 bars, group bars, region x feature, region x group)."""
+import numpy as np
+import pandas as pd
+import shap
+import matplotlib.pyplot as plt
+import seaborn as sns
+from sklearn.ensemble import RandomForestRegressor
+from config import load_data, OUT_DIR, TARGET, COUNTRY_COL, YEAR_COL, REGION_COL
+
+features = ['Y2', 'Y3', 'Y5', 'Y6', 'Y7', 'Y8', 'Y9', 'Y10', 'Y11', 'Y12', 'Y13', 'Y14',
+            'Y15', 'Y17', 'Y18', 'Y20', 'Y21', 'Y22', 'Y23']  # Y1 omitted (sex-specific Y2/Y3 kept)
+
+df = load_data()[[REGION_COL, COUNTRY_COL, YEAR_COL, TARGET] + features].copy()
+df = df.sort_values([COUNTRY_COL, YEAR_COL]).reset_index(drop=True)
+for c in features:
+    df[c] = df.groupby(COUNTRY_COL)[c].transform(lambda x: x.ffill().bfill())
+df[features] = df[features].fillna(df[features].median())
+df = df.dropna(subset=[TARGET])
+
+train_df = df[df[YEAR_COL] <= 2017]
+test_df = df[df[YEAR_COL] >= 2018].reset_index(drop=True)
+rf = RandomForestRegressor(n_estimators=600, max_depth=10, min_samples_leaf=3, min_samples_split=6,
+                           max_features=0.5, random_state=42, n_jobs=-1)
+rf.fit(train_df[features].values, train_df[TARGET].values)
+
+shap_test = shap.TreeExplainer(rf).shap_values(test_df[features].values)
+shap_df = pd.DataFrame(np.abs(shap_test), columns=features)
+shap_df["Region"] = test_df[REGION_COL].values
+
+imp_df = (pd.DataFrame({"Feature": features, "SHAP_mean": shap_df[features].mean().values})
+          .sort_values("SHAP_mean", ascending=False).head(10))
+top_features = imp_df["Feature"].tolist()
+
+group_map = {"Treatment": ["Y1", "Y2", "Y3"], "Metabolic": ["Y5", "Y6", "Y7", "Y8"],
+             "Lifestyle": ["Y9", "Y10", "Y11"], "Economic": ["Y12", "Y14"],
+             "Education": ["Y13", "Y15", "Y18"], "Demographic": ["Y17", "Y20"],
+             "Healthcare": ["Y21", "Y22", "Y23"]}
+rows = []
+for g, vs in group_map.items():
+    idx = [features.index(v) for v in vs if v in features]
+    if idx:
+        rows.append([g, shap_df[features].iloc[:, idx].mean().mean()])
+group_df = pd.DataFrame(rows, columns=["Category", "SHAP_mean"]).sort_values("SHAP_mean", ascending=False)
+
+region_df = shap_df.groupby("Region")[features].mean()
+region_df["SHAP_mean"] = region_df.mean(axis=1)
+with pd.ExcelWriter(OUT_DIR / "RF_SHAP_Results_basic.xlsx", engine="openpyxl") as w:
+    imp_df.to_excel(w, sheet_name="Top10", index=False)
+    group_df.to_excel(w, sheet_name="Groups", index=False)
+    region_df[["SHAP_mean"]].reset_index().to_excel(w, sheet_name="Region", index=False)
+
+plt.figure(figsize=(6, 4))
+plt.barh(imp_df["Feature"][::-1], imp_df["SHAP_mean"][::-1], color="#1F4E79")
+plt.title("A", loc="left"); plt.tight_layout(); plt.savefig(OUT_DIR / "Fig1.png", dpi=300); plt.close()
+
+plt.figure(figsize=(6, 4))
+plt.barh(group_df["Category"][::-1], group_df["SHAP_mean"][::-1], color="#375623")
+plt.title("B", loc="left", x=-0.2); plt.tight_layout(); plt.savefig(OUT_DIR / "Fig2.png", dpi=300); plt.close()
+
+rf_top = shap_df.groupby("Region")[top_features].mean()
+plt.figure(figsize=(6, 4))
+sns.heatmap(rf_top.div(rf_top.sum(axis=1), axis=0), cmap="YlOrRd", linewidths=0.3)
+plt.title("C", loc="left", x=-0.5); plt.tight_layout(); plt.savefig(OUT_DIR / "Fig4.png", dpi=300); plt.close()
+
+gm = pd.DataFrame({"Region": shap_df["Region"]})
+for g, vs in group_map.items():
+    idx = [features.index(v) for v in vs if v in features]
+    if idx:
+        gm[g] = shap_df[features].iloc[:, idx].mean(axis=1)
+gr = gm.groupby("Region").mean()
+plt.figure(figsize=(6, 4))
+sns.heatmap(gr.div(gr.sum(axis=1), axis=0), cmap="Blues", linewidths=0.3)
+plt.title("D", loc="left", x=-0.5); plt.tight_layout(); plt.savefig(OUT_DIR / "Fig5.png", dpi=300); plt.close()
+print("DONE ->", OUT_DIR)

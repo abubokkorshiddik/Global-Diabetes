@@ -1,0 +1,61 @@
+"""Region x Year heatmaps of diabetes prevalence (X1-X6).
+Produces: (1) X1 only, (2) 3x2 panel per indicator, (3) standardized combined,
+(4) combined original-scale, (5) combined with horizontal bottom colourbar."""
+import matplotlib.pyplot as plt
+import seaborn as sns
+from config import load_data, OUT_DIR, INDICATORS as ind
+
+df = load_data()
+reg_time = df.groupby(["Region", "Year"])[ind].mean().reset_index()
+
+
+def combined_matrix(frame):
+    long = frame.melt(id_vars=["Region", "Year"], value_vars=ind,
+                      var_name="Indicator", value_name="Value")
+    long["Region_Indicator"] = long["Region"] + " | " + long["Indicator"]
+    return long.pivot_table(index="Region_Indicator", columns="Year", values="Value", aggfunc="mean")
+
+
+# 1. X1 only
+plt.figure(figsize=(16, 6))
+sns.heatmap(reg_time.pivot(index="Region", columns="Year", values="X1"), cmap="YlOrRd", linewidths=0.2)
+plt.title("Temporal Evolution of Diabetes Prevalence by Region (X1)", fontsize=14)
+plt.xlabel("Year"); plt.ylabel("WHO Region"); plt.tight_layout()
+plt.savefig(OUT_DIR / "heatmap_X1.png", dpi=300, bbox_inches="tight"); plt.close()
+
+# 2. Six panels
+sns.set_style("white")
+fig, axes = plt.subplots(3, 2, figsize=(18, 12))
+for ax, var in zip(axes.flatten(), ind):
+    sns.heatmap(reg_time.pivot(index="Region", columns="Year", values=var),
+                ax=ax, cmap="YlOrBr", cbar=True, linewidths=0.2)
+    ax.set_title(f"Diabetes Indicator {var}", fontsize=11)
+plt.suptitle("Temporal Evolution of Diabetes Prevalence Across Regions (X1–X6)", fontsize=16)
+plt.tight_layout()
+fig.savefig(OUT_DIR / "heatmap_panels_X1_X6.png", dpi=300, bbox_inches="tight"); plt.close(fig)
+
+# 3. Standardized combined
+norm = reg_time.copy()
+for c in ind:
+    norm[c] = (norm[c] - norm[c].mean()) / norm[c].std()
+plt.figure(figsize=(20, 10))
+sns.heatmap(combined_matrix(norm), cmap="RdYlBu_r", center=0, linewidths=0.1,
+            cbar_kws={"label": "Standardized Diabetes Burden"})
+plt.title("Global Temporal Diabetes Structure Across Regions and Indicators (X1–X6)", fontsize=16)
+plt.xlabel("Year"); plt.ylabel("Region | Indicator"); plt.tight_layout()
+plt.savefig(OUT_DIR / "heatmap_combined_standardized.png", dpi=300, bbox_inches="tight"); plt.close()
+
+# 4. Combined, original scale, side colourbar
+mat = combined_matrix(reg_time)
+plt.figure(figsize=(10, 10))
+sns.heatmap(mat, cmap="YlOrRd", linewidths=0.1, cbar_kws={"label": "Diabetes Prevalence (%)"})
+plt.xlabel("Year"); plt.ylabel("Region | Indicator"); plt.tight_layout()
+plt.savefig(OUT_DIR / "diabetes_temporal_heatmap.png", dpi=600, bbox_inches="tight"); plt.close()
+
+# 5. Combined, horizontal colourbar at bottom
+plt.figure(figsize=(10, 10))
+sns.heatmap(mat, cmap="YlOrRd", linewidths=0.1,
+            cbar_kws={"label": "Diabetes Prevalence (%)", "orientation": "horizontal", "pad": 0.08})
+plt.xlabel("Year"); plt.ylabel("Region | Indicator"); plt.tight_layout()
+plt.savefig(OUT_DIR / "diabetes_temporal_heatmap_bottom_legend.png", dpi=600, bbox_inches="tight"); plt.close()
+print("Heatmaps saved to", OUT_DIR)

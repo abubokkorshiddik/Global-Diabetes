@@ -1,0 +1,48 @@
+"""ILLUSTRATIVE policy-scenario projections (2022-2050) by WHO region.
+NOTE: scenarios are simple multiplicative shocks on a constant-growth trend - not model-based
+estimates. Replace `forecast()` with predictions from a fitted model before reporting results."""
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+import seaborn as sns
+from config import load_data, OUT_DIR
+
+df = load_data()
+years = np.arange(2022, 2051)
+regions = df['Region'].unique()
+scenarios = {"Status quo": 1.00, "Obesity -20%": 0.85, "UHC achieved": 0.90, "Combined": 0.75}
+colors = {"Africa": "#1a56db", "Americas": "#e02424", "Europe": "#0e9f6e",
+          "South-East Asia": "#e3a008", "Eastern Mediterranean": "#7c3aed", "Western Pacific": "#f97316"}
+
+
+def forecast(base, growth=0.012, shock=1.0):
+    return base * (1 + growth) ** (years - 2022) * shock
+
+
+# Panel A: spaghetti plot
+plt.figure(figsize=(14, 8))
+for region in regions:
+    base = df[df['Region'] == region]['X1'].mean()
+    for name, factor in scenarios.items():
+        mean_pred = forecast(base, shock=factor)
+        c = colors.get(region, "#333333")
+        plt.plot(years, mean_pred, label=f"{region} - {name}", color=c, linewidth=2, alpha=0.8)
+        plt.fill_between(years, mean_pred * 0.95, mean_pred * 1.05, color=c, alpha=0.08)
+plt.xlabel("Year"); plt.ylabel("Projected Diabetes Prevalence (%)")
+plt.title("Spaghetti Forecast of Diabetes Prevalence under Policy Scenarios (2022–2050)")
+plt.legend(ncol=2, fontsize=8); plt.grid(alpha=0.2)
+plt.savefig(OUT_DIR / "panelA_spaghetti_forecast.png", dpi=600, bbox_inches='tight'); plt.close()
+
+# Panel B: 2050 divergence matrix
+matrix = pd.DataFrame(index=regions, columns=scenarios.keys(), dtype=float)
+for region in regions:
+    base = df[df['Region'] == region]['X1'].mean()
+    for scen, factor in scenarios.items():
+        matrix.loc[region, scen] = forecast(base, shock=factor)[-1]
+plt.figure(figsize=(10, 6))
+sns.heatmap(matrix.astype(float), annot=True, fmt=".2f", cmap="YlOrRd", linewidths=0.5,
+            cbar_kws={'label': 'Predicted Prevalence in 2050'})
+plt.title("Scenario Divergence Matrix for Diabetes Prevalence (2050)")
+plt.xlabel("Scenarios"); plt.ylabel("WHO Regions")
+plt.savefig(OUT_DIR / "panelB_divergence_matrix.png", dpi=600, bbox_inches='tight'); plt.close()
+print("Scenario figures saved.")

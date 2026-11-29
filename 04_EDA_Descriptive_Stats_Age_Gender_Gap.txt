@@ -1,0 +1,52 @@
+"""Exploratory summary: overall / regional / yearly / country rankings, age-gap and gender-gap analysis."""
+import pandas as pd
+from config import load_data, OUT_DIR, INDICATORS as cols
+
+df = load_data()
+
+overall = pd.DataFrame()
+for c in cols:
+    overall.loc[c, "Mean"] = df[c].mean()
+    overall.loc[c, "SD"] = df[c].std()
+    overall.loc[c, "Min"] = df[c].min()
+    overall.loc[c, "Q1"] = df[c].quantile(0.25)
+    overall.loc[c, "Median"] = df[c].median()
+    overall.loc[c, "Q3"] = df[c].quantile(0.75)
+    overall.loc[c, "Max"] = df[c].max()
+
+regional = df.groupby("Region")[cols].agg(["mean", "std", "min", "max", "median"])
+yearly = df.groupby("Year")[cols].mean().reset_index()
+
+country_global = df.groupby("Country")[cols].mean().mean(axis=1)
+top5 = country_global.sort_values(ascending=False).head(5).to_frame("Top5_Global")
+bottom5 = country_global.sort_values().head(5).to_frame("Bottom5_Global")
+
+parts = []
+for year in sorted(df["Year"].unique()):
+    m = df[df["Year"] == year].groupby("Country")[cols].mean().mean(axis=1)
+    t5, b5 = m.sort_values(ascending=False).head(5), m.sort_values().head(5)
+    parts.append(pd.DataFrame({"Year": year, "Top5_Country": t5.index, "Top5_Value": t5.values}))
+    parts.append(pd.DataFrame({"Year": year, "Bottom5_Country": b5.index, "Bottom5_Value": b5.values}))
+year_tb = pd.concat(parts, ignore_index=True)
+
+df["Age_gap_both"] = df["X2"] - df["X1"]
+df["Age_gap_female"] = df["X4"] - df["X3"]
+df["Age_gap_male"] = df["X6"] - df["X5"]
+age_cols = ["Age_gap_both", "Age_gap_female", "Age_gap_male"]
+df["Gender_gap_18+"] = df["X5"] - df["X4"]
+df["Gender_gap_30+"] = df["X6"] - df["X3"]
+gen_cols = ["Gender_gap_18+", "Gender_gap_30+"]
+
+out = OUT_DIR / "Diabetes_EDA_Output.xlsx"
+with pd.ExcelWriter(out, engine="openpyxl") as w:
+    overall.to_excel(w, sheet_name="Overall_Summary")
+    regional.to_excel(w, sheet_name="Regional_Summary")
+    yearly.to_excel(w, sheet_name="Yearly_Summary")
+    top5.to_excel(w, sheet_name="Top5_Global")
+    bottom5.to_excel(w, sheet_name="Bottom5_Global")
+    year_tb.to_excel(w, sheet_name="Yearly_TopBottom", index=False)
+    df[age_cols].describe().to_excel(w, sheet_name="AgeGap_Summary")
+    df.groupby("Region")[age_cols].mean().reset_index().to_excel(w, sheet_name="AgeGap_Region")
+    df[gen_cols].describe().to_excel(w, sheet_name="GenderGap_Summary")
+    df.groupby("Region")[gen_cols].mean().reset_index().to_excel(w, sheet_name="GenderGap_Region")
+print("Saved:", out)

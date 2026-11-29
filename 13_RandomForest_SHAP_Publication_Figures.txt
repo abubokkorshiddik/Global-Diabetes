@@ -1,0 +1,403 @@
+"""Random Forest + SHAP - publication pipeline.
+Main figure (A top-10 %, B group %, C region x top-10, D region x group), supporting figures S1-S11
+(each saved separately in results/Supporting_Figures) and a multi-sheet Excel workbook."""
+import os, warnings
+import numpy as np
+import pandas as pd
+import shap
+import matplotlib
+matplotlib.use('Agg')
+import matplotlib.pyplot as plt
+import matplotlib.gridspec as gridspec
+import matplotlib.patches as mpatches
+from matplotlib.colors import Normalize
+from matplotlib.cm import ScalarMappable
+import seaborn as sns
+from statsmodels.nonparametric.smoothers_lowess import lowess
+import openpyxl
+from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
+from openpyxl.utils import get_column_letter
+from openpyxl.drawing.image import Image as XLImage
+from sklearn.ensemble import RandomForestRegressor
+from config import load_data, OUT_DIR, TARGET, COUNTRY_COL, YEAR_COL, REGION_COL
+
+warnings.filterwarnings('ignore')
+SUPP_DIR = OUT_DIR / "Supporting_Figures"
+SUPP_DIR.mkdir(parents=True, exist_ok=True)
+
+FEATURES = ['Y2', 'Y3', 'Y5', 'Y6', 'Y7', 'Y8', 'Y9', 'Y10', 'Y11', 'Y12', 'Y13', 'Y14',
+            'Y15', 'Y17', 'Y18', 'Y20', 'Y21', 'Y22', 'Y23']
+GROUP_MAP = {'Treatment': ['Y2', 'Y3'], 'Metabolic': ['Y5', 'Y6', 'Y7', 'Y8'], 'Lifestyle': ['Y9', 'Y10', 'Y11'],
+             'Economic': ['Y12', 'Y14'], 'Education': ['Y13', 'Y15', 'Y18'], 'Demographic': ['Y17', 'Y20'],
+             'Healthcare': ['Y21', 'Y22', 'Y23']}
+PAL = dict(blue='#1F4E79', ltblue='#2E75B6', green='#375623', ltgreen='#538135', teal='#00897B', red='#C0392B',
+           orange='#E67E22', gray='#5D6D7E', bg='#F8FAFC', grid='#E5E7EB', zero='#374151')
+GROUP_COLS = [PAL['blue'], PAL['ltblue'], PAL['teal'], PAL['green'], PAL['ltgreen'], PAL['orange'], PAL['red']]
+
+plt.rcParams.update({'font.family': 'Arial', 'font.size': 13, 'axes.titlesize': 15, 'axes.labelsize': 14,
+                     'xtick.labelsize': 13, 'ytick.labelsize': 13, 'legend.fontsize': 12,
+                     'legend.title_fontsize': 13, 'axes.linewidth': 1.0, 'figure.dpi': 150,
+                     'axes.spines.top': False, 'axes.spines.right': False})
+
+# ------------------------------------------------------------------ data + model
+df = load_data()[[REGION_COL, COUNTRY_COL, YEAR_COL, TARGET] + FEATURES].copy()
+df = df.sort_values([COUNTRY_COL, YEAR_COL]).reset_index(drop=True)
+for c in FEATURES:
+    df[c] = df.groupby(COUNTRY_COL)[c].transform(lambda x: x.ffill().bfill())
+df[FEATURES] = df[FEATURES].fillna(df[FEATURES].median())
+df = df.dropna(subset=[TARGET]).reset_index(drop=True)
+train_df, test_df = df[df[YEAR_COL] <= 2017].reset_index(drop=True), df[df[YEAR_COL] >= 2018].reset_index(drop=True)
+X_train, y_train, X_test = train_df[FEATURES].values, train_df[TARGET].values, test_df[FEATURES].values
+print(f"Train: {len(X_train):,} | Test: {len(X_test):,}")
+
+rf = RandomForestRegressor(n_estimators=600, max_depth=10, min_samples_leaf=3, min_samples_split=6,
+                           max_features=0.5, random_state=42, n_jobs=-1).fit(X_train, y_train)
+shap_vals = shap.TreeExplainer(rf).shap_values(X_test)
+shap_abs = np.abs(shap_vals)
+mean_shap = shap_abs.mean(axis=0)
+shap_pct = mean_shap / mean_shap.sum() * 100
+feat_names = FEATURES
+rank_order = np.argsort(mean_shap)[::-1]
+rank_labels = [feat_names[i] for i in rank_order]
+top10_idx = rank_order[:10]
+top10_labels = [feat_names[i] for i in top10_idx]
+
+shap_df = pd.DataFrame(shap_vals, columns=feat_names)
+shap_abs_df = pd.DataFrame(shap_abs, columns=feat_names)
+for d in (shap_df, shap_abs_df):
+    d[REGION_COL], d[COUNTRY_COL], d[YEAR_COL] = (test_df[REGION_COL].values, test_df[COUNTRY_COL].values,
+                                                  test_df[YEAR_COL].values)
+
+importance_df = pd.DataFrame({
+    'Rank': np.argsort(mean_shap)[::-1].argsort() + 1, 'Feature': feat_names,
+    'Mean_SHAP': shap_vals.mean(0).round(5), 'Mean_abs_SHAP': mean_shap.round(5),
+    'SHAP_Contribution_%': shap_pct.round(3),
+    'Direction': ['Positive' if v > 0 else 'Negative' for v in shap_vals.mean(0)],
+}).sort_values('Rank').reset_index(drop=True)
+
+rows = []
+for g, vs in GROUP_MAP.items():
+    valid = [v for v in vs if v in FEATURES]
+    idx = [FEATURES.index(v) for v in valid]
+    rows.append(dict(Group=g, Mean_abs_SHAP=round(shap_abs[:, idx].mean(), 5),
+                     SHAP_Contribution_pct=round(shap_pct[idx].sum(), 3), N_Features=len(valid),
+                     Lead_Feature=feat_names[idx[int(np.argmax(mean_shap[idx]))]], Features=', '.join(valid)))
+group_df = pd.DataFrame(rows).sort_values('SHAP_Contribution_pct', ascending=False).reset_index(drop=True)
+group_df.insert(0, 'Rank', range(1, len(group_df) + 1))
+
+reg_abs = shap_abs_df.groupby(REGION_COL)[feat_names].mean()
+reg_pct = reg_abs.div(reg_abs.sum(axis=1), axis=0) * 100
+grp_mat = pd.DataFrame({REGION_COL: shap_abs_df[REGION_COL]})
+for g, vs in GROUP_MAP.items():
+    grp_mat[g] = shap_abs_df[[v for v in vs if v in FEATURES]].mean(axis=1)
+reg_grp_abs = grp_mat.groupby(REGION_COL).mean()
+reg_grp_pct = reg_grp_abs.div(reg_grp_abs.sum(axis=1), axis=0) * 100
+
+ctry_df = test_df[[COUNTRY_COL, REGION_COL, TARGET]].copy()
+for fn in feat_names:
+    ctry_df[fn] = shap_df[fn].values
+ctry_mean = ctry_df.groupby([COUNTRY_COL, REGION_COL]).mean().reset_index()
+row_tot = ctry_mean[feat_names].abs().sum(axis=1)
+for fn in feat_names:
+    ctry_mean[fn + '_pct'] = (ctry_mean[fn].abs() / row_tot * 100).round(3)
+
+yr_df = test_df[[YEAR_COL]].copy()
+for fn in feat_names:
+    yr_df[fn] = shap_df[fn].values
+yr_mean = yr_df.groupby(YEAR_COL).mean().reset_index()
+yr_tot = yr_mean[feat_names].abs().sum(axis=1)
+for fn in feat_names:
+    yr_mean[fn + '_pct'] = (yr_mean[fn].abs() / yr_tot * 100).round(3)
+print("SHAP tables ready")
+
+
+def style_ax(ax, grid='x'):
+    ax.set_facecolor(PAL['bg']); ax.spines[['top', 'right']].set_visible(False); ax.set_axisbelow(True)
+    if 'x' in grid: ax.xaxis.grid(True, color=PAL['grid'], lw=0.7)
+    if 'y' in grid: ax.yaxis.grid(True, color=PAL['grid'], lw=0.7)
+
+
+def save(fig, path):
+    fig.savefig(path, dpi=300, bbox_inches='tight'); plt.close(fig); print("saved", path.name)
+
+
+# ------------------------------------------------------------------ MAIN FIGURE
+fig = plt.figure(figsize=(24, 20))
+gs = gridspec.GridSpec(2, 2, figure=fig, hspace=0.42, wspace=0.38, left=0.08, right=0.97, top=0.95, bottom=0.07)
+axA, axB, axC, axD = [fig.add_subplot(gs[i, j]) for i in (0, 1) for j in (0, 1)]
+
+top10_pct, top10_dir = shap_pct[top10_idx], shap_vals.mean(0)[top10_idx]
+cols_a = [PAL['ltblue'] if d > 0 else PAL['red'] for d in top10_dir]
+order = np.argsort(top10_pct)
+bars = axA.barh([top10_labels[i] for i in order], top10_pct[order], color=[cols_a[i] for i in order],
+                edgecolor='white', linewidth=0.5, height=0.65)
+for b, v in zip(bars, top10_pct[order]):
+    axA.text(v + 0.10, b.get_y() + b.get_height() / 2, f'{v:.2f}%', va='center', fontsize=12, fontweight='600')
+axA.set_xlabel('SHAP Contribution (%)', fontsize=14, fontweight='600')
+axA.set_title('A', fontsize=18, fontweight='bold', loc='left', pad=10); style_ax(axA)
+axA.legend(handles=[mpatches.Patch(color=PAL['ltblue'], label='Positive effect'),
+                    mpatches.Patch(color=PAL['red'], label='Negative effect')],
+           title='Direction', loc='lower right', framealpha=0.95)
+
+g_p, g_l = group_df['SHAP_Contribution_pct'].values, group_df['Group'].values
+bars = axB.barh(g_l[::-1], g_p[::-1], color=GROUP_COLS[:len(g_l)][::-1], edgecolor='white', linewidth=0.5, height=0.6)
+for b, v in zip(bars, g_p[::-1]):
+    axB.text(v + 0.10, b.get_y() + b.get_height() / 2, f'{v:.2f}%', va='center', fontsize=12, fontweight='600')
+axB.set_xlabel('SHAP Contribution (%)', fontsize=14, fontweight='600')
+axB.set_title('B', fontsize=18, fontweight='bold', loc='left', pad=10); style_ax(axB)
+
+r10 = reg_pct[top10_labels]
+sns.heatmap(r10, ax=axC, cmap='YlOrRd', linewidths=0.4, linecolor='white', annot=r10.round(1),
+            annot_kws={'fontsize': 11, 'fontweight': '600'}, fmt='.1f', cbar_kws={'shrink': 0.85, 'label': 'SHAP Contribution (%)'})
+axC.set_title('C', fontsize=18, fontweight='bold', loc='left', pad=10)
+axC.set_xlabel('Feature', fontsize=14, fontweight='600'); axC.set_ylabel('Region', fontsize=14, fontweight='600')
+axC.tick_params(axis='x', rotation=40, labelsize=12); axC.tick_params(axis='y', rotation=0, labelsize=12)
+
+sns.heatmap(reg_grp_pct, ax=axD, cmap='Blues', linewidths=0.4, linecolor='white', annot=reg_grp_pct.round(1),
+            annot_kws={'fontsize': 11, 'fontweight': '600'}, fmt='.1f', cbar_kws={'shrink': 0.85, 'label': 'SHAP Contribution (%)'})
+axD.set_title('D', fontsize=18, fontweight='bold', loc='left', pad=10)
+axD.set_xlabel('Feature Group', fontsize=14, fontweight='600'); axD.set_ylabel('Region', fontsize=14, fontweight='600')
+axD.tick_params(axis='x', rotation=30, labelsize=12); axD.tick_params(axis='y', rotation=0, labelsize=12)
+p_main = OUT_DIR / 'Figure_Main_ABCD.png'
+save(fig, p_main)
+
+
+# ------------------------------------------------------------------ SUPPORTING FIGURES
+def beeswarm(ax, sv_mat, fv_mat, idx_list, labels, ms=8):
+    for rank, fi in enumerate(idx_list):
+        sv, fv = sv_mat[:, fi], fv_mat[:, fi]
+        norm = (fv - fv.min()) / (fv.max() - fv.min() + 1e-9)
+        ax.scatter(sv, rank + np.random.uniform(-0.22, 0.22, len(sv)), c=plt.cm.RdBu_r(norm), s=ms,
+                   alpha=0.55, linewidths=0, rasterized=True)
+        ax.scatter(sv.mean(), rank, c='black', s=55, marker='D', edgecolors='white', linewidths=0.6, zorder=5)
+    ax.axvline(0, color=PAL['zero'], linewidth=1.2)
+    ax.set_yticks(range(len(idx_list))); ax.set_yticklabels(labels, fontsize=13)
+    ax.set_xlabel('SHAP Value', fontsize=14, fontweight='600'); style_ax(ax, 'x')
+
+
+def feature_cbar(fig, ax, shrink):
+    sm = ScalarMappable(cmap=plt.cm.RdBu_r, norm=Normalize(0, 1)); sm.set_array([])
+    cb = fig.colorbar(sm, ax=ax, shrink=shrink, pad=0.02)
+    cb.set_ticks([0, 0.5, 1]); cb.set_ticklabels(['Low', 'Mid', 'High'], fontsize=12); cb.set_label('Feature Value', fontsize=13)
+
+
+# S1 beeswarm all features
+np.random.seed(42)
+f, ax = plt.subplots(figsize=(13, 12))
+beeswarm(ax, shap_vals, X_test, list(rank_order[::-1]), rank_labels[::-1])
+ax.set_title('A', fontsize=18, fontweight='bold', loc='left', pad=10)
+feature_cbar(f, ax, 0.4); f.tight_layout(); p_s1 = SUPP_DIR / 'S1_Beeswarm_AllFeatures.png'; save(f, p_s1)
+
+# S2 dependence plots
+ncols = 4; nrows = int(np.ceil(len(FEATURES) / ncols))
+f, axes = plt.subplots(nrows, ncols, figsize=(ncols * 5.5, nrows * 4.5)); axes = axes.flatten()
+for k, fi in enumerate(rank_order):
+    ax = axes[k]; sv, fv = shap_vals[:, fi], X_test[:, fi]
+    fn = (fv - fv.min()) / (fv.max() - fv.min() + 1e-9)
+    ax.scatter(fn, sv, c=fn, cmap='RdBu_r', s=10, alpha=0.40, linewidths=0, rasterized=True, norm=Normalize(0, 1))
+    si = np.argsort(fn); smo = lowess(sv[si], fn[si], frac=0.40, it=2, return_sorted=True)
+    ax.plot(smo[:, 0], smo[:, 1], color='black', linewidth=2.2, solid_capstyle='round', zorder=4)
+    ax.axhline(0, color=PAL['zero'], linewidth=0.8, linestyle='--', alpha=0.6)
+    ax.set_title(feat_names[fi], fontsize=13, fontweight='700', pad=5)
+    ax.set_xlabel('Norm. Value', fontsize=12); ax.set_ylabel('SHAP', fontsize=12); ax.tick_params(labelsize=11)
+    style_ax(ax, 'xy')
+    ax.text(0.97, 0.95, f'{shap_pct[fi]:.2f}%', transform=ax.transAxes, fontsize=11, ha='right', va='top',
+            color=PAL['blue'], fontweight='bold')
+for j in range(len(FEATURES), len(axes)): axes[j].set_visible(False)
+f.tight_layout(rect=[0, 0, 1, 0.98]); p_s2 = SUPP_DIR / 'S2_Dependence_AllFeatures.png'; save(f, p_s2)
+
+
+def region_heat(data, cmap, fmt, label, title, fname, figsize, annot_size=11, xr=40):
+    f, ax = plt.subplots(figsize=figsize)
+    sns.heatmap(data, ax=ax, cmap=cmap, linewidths=0.35, linecolor='white', annot=data.round(3 if fmt == '.3f' else 4 if fmt == '.4f' else 1),
+                annot_kws={'fontsize': annot_size, 'fontweight': '600'}, fmt=fmt, cbar_kws={'shrink': 0.8, 'label': label})
+    ax.set_title(title, fontsize=18, fontweight='bold', loc='left', pad=10)
+    ax.tick_params(axis='x', rotation=xr, labelsize=12); ax.tick_params(axis='y', rotation=0, labelsize=13)
+    ax.set_ylabel('Region', fontsize=14, fontweight='600')
+    f.tight_layout(); p = SUPP_DIR / fname; save(f, p); return p, ax
+
+
+p_s3, ax = region_heat(reg_abs[rank_labels], 'YlOrRd', '.3f', 'Mean |SHAP|', 'A', 'S3_Region_Feature_MeanSHAP.png', (22, 7))
+p_s4, _ = region_heat(reg_pct[rank_labels], 'Blues', '.1f', 'SHAP Contribution (%)', 'B', 'S4_Region_Feature_SHAP_PCT.png', (22, 7))
+p_s5, _ = region_heat(reg_grp_abs, 'YlOrRd', '.4f', 'Mean |SHAP|', 'C', 'S5_Region_Group_MeanSHAP.png', (14, 6), 12, 30)
+p_s6, _ = region_heat(reg_grp_pct, 'Blues', '.1f', 'SHAP Contribution (%)', 'D', 'S6_Region_Group_SHAP_PCT.png', (14, 6), 12, 30)
+
+# S7 temporal per feature
+for fi in rank_order:
+    fc = feat_names[fi]; yrs = yr_mean[YEAR_COL].values
+    f, ax = plt.subplots(figsize=(8, 5))
+    ax.fill_between(yrs, yr_mean[fc].values, alpha=0.18, color=PAL['ltblue'])
+    ax.plot(yrs, yr_mean[fc].values, marker='o', markersize=7, linewidth=2.2, color=PAL['blue'])
+    ax.axhline(0, color=PAL['zero'], linewidth=0.8, linestyle='--', alpha=0.6)
+    ax2 = ax.twinx()
+    ax2.plot(yrs, yr_mean[fc + '_pct'].values, marker='s', markersize=6, linewidth=2.0, color=PAL['orange'], linestyle='--', alpha=0.85)
+    ax2.set_ylabel('SHAP Contribution (%)', fontsize=13, color=PAL['orange'])
+    ax2.tick_params(axis='y', labelsize=12, colors=PAL['orange']); ax2.spines[['top', 'right']].set_visible(False)
+    ax.set_xlabel('Year', fontsize=14, fontweight='600'); ax.set_ylabel('Mean SHAP', fontsize=14, fontweight='600')
+    ax.set_title(fc, fontsize=16, fontweight='bold', loc='left'); style_ax(ax, 'y')
+    f.tight_layout(); save(f, SUPP_DIR / f'S7_Temporal_{fc}.png')
+
+# S8 country heatmap
+ctry_heat = ctry_mean.set_index(COUNTRY_COL)[top10_labels].sort_values(top10_labels[0], ascending=False)
+f, ax = plt.subplots(figsize=(18, max(10, len(ctry_heat) * 0.22)))
+sns.heatmap(ctry_heat, ax=ax, cmap='RdBu_r', center=0, linewidths=0.15, linecolor='#E0E0E0',
+            cbar_kws={'shrink': 0.5, 'label': 'Mean SHAP Value'}, xticklabels=True, yticklabels=True)
+ax.set_title('A', fontsize=18, fontweight='bold', loc='left', pad=10)
+ax.set_xlabel('Feature (Top 10)', fontsize=14, fontweight='600'); ax.set_ylabel('Country', fontsize=14, fontweight='600')
+ax.tick_params(axis='x', rotation=35, labelsize=12); ax.tick_params(axis='y', labelsize=7)
+f.tight_layout(); p_s8 = SUPP_DIR / 'S8_Country_SHAP_Top10.png'; save(f, p_s8)
+
+# S9 per-region beeswarm
+for reg in sorted(test_df[REGION_COL].unique()):
+    m = test_df[REGION_COL].values == reg
+    sv_r, fv_r = shap_vals[m], X_test[m]
+    top_r = np.argsort(np.abs(sv_r).mean(0))[-10:]
+    np.random.seed(42)
+    f, ax = plt.subplots(figsize=(10, 7))
+    beeswarm(ax, sv_r, fv_r, list(top_r[::-1]), [feat_names[i] for i in top_r[::-1]], ms=10)
+    ax.set_title(reg, fontsize=16, fontweight='bold', loc='left', pad=8)
+    ax.text(0.98, 0.02, f'n={m.sum():,}', transform=ax.transAxes, fontsize=12, ha='right', color=PAL['gray'])
+    feature_cbar(f, ax, 0.45); f.tight_layout()
+    save(f, SUPP_DIR / f"S9_Beeswarm_{reg.replace(' ', '_').replace('/', '_')}.png")
+
+# S10 / S11 stacked bars
+for data, colors, title, lt, fname in [
+        (reg_grp_pct, GROUP_COLS[:len(GROUP_MAP)], 'A', 'Feature Group', 'S10_StackedBar_Region_Group.png'),
+        (reg_pct[top10_labels], plt.cm.tab10(np.linspace(0, 1, 10)), 'B', 'Feature (Top 10)', 'S11_StackedBar_Region_Top10.png')]:
+    f, ax = plt.subplots(figsize=(14, 7))
+    data.plot(kind='barh', stacked=True, ax=ax, color=colors, edgecolor='white', linewidth=0.5)
+    ax.set_xlabel('SHAP Contribution (%)', fontsize=14, fontweight='600'); ax.set_ylabel('Region', fontsize=14, fontweight='600')
+    ax.set_title(title, fontsize=18, fontweight='bold', loc='left', pad=10)
+    ax.legend(title=lt, fontsize=11, bbox_to_anchor=(1.01, 1), loc='upper left', framealpha=0.95)
+    ax.set_xlim(0, 105); style_ax(ax, 'x'); f.tight_layout(); p = SUPP_DIR / fname; save(f, p)
+    if title == 'A': p_s10 = p
+    else: p_s11 = p
+
+# ------------------------------------------------------------------ EXCEL
+print("Building Excel workbook...")
+SF = lambda b=False, sz=11, c='000000', i=False: Font(name='Arial', bold=b, size=sz, color=c, italic=i)
+FF = lambda c: PatternFill('solid', start_color=c)
+CA = Alignment(horizontal='center', vertical='center', wrap_text=True)
+CLA = Alignment(horizontal='left', vertical='center')
+thin = Side(style='thin', color='BFBFBF'); BD = Border(left=thin, right=thin, top=thin, bottom=thin)
+
+
+def ap(cell, font=None, fill=None, align=None, border=None):
+    if font: cell.font = font
+    if fill: cell.fill = fill
+    if align: cell.alignment = align
+    if border: cell.border = border
+
+
+def new_sheet(wb, name, title, ncols, headers, fill='1F4E79', hfill='2E75B6', hheight=22):
+    ws = wb.create_sheet(name); ws.sheet_view.showGridLines = False
+    ws.merge_cells(f'A1:{get_column_letter(ncols)}1'); ws['A1'] = title
+    ap(ws['A1'], SF(True, 13, 'FFFFFF'), FF(fill), CA); ws.row_dimensions[1].height = 30
+    for j, h in enumerate(headers, 1):
+        ap(ws.cell(2, j, h), SF(True, 11, 'FFFFFF'), FF(hfill), CA, BD)
+    ws.row_dimensions[2].height = hheight
+    return ws
+
+
+def fill_rows(ws, rows, first_bold=True, alt_a='F2F7FC', row_h=18, sz=11, start=3, bold_rows=(), bold_fill=None):
+    for i, vals in enumerate(rows):
+        r = start + i; bg = bold_fill if (i in bold_rows and bold_fill) else (alt_a if r % 2 == 0 else 'FFFFFF')
+        for j, v in enumerate(vals, 1):
+            ap(ws.cell(r, j, v), SF(i in bold_rows, sz), FF(bg), CLA if j == 1 else CA, BD)
+        ws.row_dimensions[r].height = row_h
+
+
+def widths(ws, ws_list):
+    for i, w in enumerate(ws_list, 1): ws.column_dimensions[get_column_letter(i)].width = w
+
+
+wb = openpyxl.Workbook(); wb.remove(wb.active)
+
+ws0 = wb.create_sheet('README'); ws0.sheet_view.showGridLines = False
+ws0.merge_cells('A1:C1'); ws0['A1'] = 'RF + SHAP Analysis — Workbook Contents'
+ap(ws0['A1'], SF(True, 13, 'FFFFFF'), FF('1F4E79'), CA); ws0.row_dimensions[1].height = 30
+ws0.merge_cells('A2:C2'); ws0['A2'] = 'Train: 1990-2017 | Test: 2018-2022 | SHAP computed on test set'
+ap(ws0['A2'], SF(False, 10, 'FFFFFF', True), FF('2E75B6'), CA)
+guide = [('1_GlobalRanking', 'All features ranked by SHAP contribution (%) + mean |SHAP| + direction'),
+         ('2_GroupContribution', 'Feature groups ranked by SHAP contribution (%)'),
+         ('3_Region_Feature_abs', 'Region x Feature - mean |SHAP|'),
+         ('4_Region_Feature_pct', 'Region x Feature - SHAP contribution (%) row-normalised'),
+         ('5_Region_Group_abs', 'Region x Group - mean |SHAP|'),
+         ('6_Region_Group_pct', 'Region x Group - SHAP contribution (%) row-normalised'),
+         ('7_Country_SHAP', 'Country-level mean SHAP and contribution % per feature'),
+         ('8_Temporal_SHAP', 'Year-level mean SHAP and contribution % per feature (2018-2022)'),
+         ('9_RawSHAP_Test', 'Raw signed SHAP values for every test observation'),
+         ('10_Figures', 'Embedded main and supporting figures')]
+for i, (s, d) in enumerate(guide, 4):
+    ws0.cell(i, 1, s); ws0.cell(i, 2, d); fh = 'DDEBF7' if i % 2 == 0 else 'EBF5FB'
+    ap(ws0.cell(i, 1), SF(True, 10, '1F4E79'), FF(fh), CLA, BD); ws0.merge_cells(f'B{i}:C{i}')
+    ap(ws0.cell(i, 2), SF(False, 10), FF(fh), CLA, BD)
+widths(ws0, [30, 75, 5])
+
+ws = new_sheet(wb, '1_GlobalRanking', 'SHAP Global Feature Importance (Test Set 2018-2022)', 7,
+               ['Rank', 'Feature', 'Mean SHAP (signed)', 'Mean |SHAP|', 'SHAP Contribution (%)', 'Direction', 'Cumulative %'])
+cum, rows = 0, []
+for _, r in importance_df.iterrows():
+    cum += r['SHAP_Contribution_%']
+    rows.append([r['Rank'], r['Feature'], r['Mean_SHAP'], r['Mean_abs_SHAP'], f"{r['SHAP_Contribution_%']:.3f}%", r['Direction'], f"{cum:.2f}%"])
+fill_rows(ws, rows, bold_rows=(0, 1, 2), bold_fill='FFF9C4'); widths(ws, [6, 14, 18, 14, 22, 12, 14]); ws.freeze_panes = 'A3'
+
+ws = new_sheet(wb, '2_GroupContribution', 'SHAP Feature Group Contribution (Test Set 2018-2022)', 6,
+               ['Rank', 'Group', 'Mean |SHAP|', 'SHAP Contribution (%)', 'Lead Feature', 'Features'], fill='375623', hfill='538135')
+fill_rows(ws, [[r['Rank'], r['Group'], r['Mean_abs_SHAP'], f"{r['SHAP_Contribution_pct']:.3f}%", r['Lead_Feature'], r['Features']]
+               for _, r in group_df.iterrows()], bold_rows=(0,), bold_fill='FFF9C4')
+widths(ws, [6, 16, 14, 22, 16, 50])
+
+
+def matrix_sheet(name, title, mat, rounding, fill='1F4E79', hfill='2E75B6', w=14, hh=55):
+    mat = mat.reset_index(); cols = list(mat.columns[1:])
+    ws = new_sheet(wb, name, title, len(cols) + 1, [REGION_COL] + cols, fill, hfill, hh)
+    fill_rows(ws, [[r[REGION_COL]] + [round(r[c], rounding) for c in cols] for _, r in mat.iterrows()])
+    for i in range(3, 3 + len(mat)): ws.cell(i, 1).font = SF(True)
+    ws.column_dimensions['A'].width = 22
+    for j in range(2, len(cols) + 2): ws.column_dimensions[get_column_letter(j)].width = w
+    ws.freeze_panes = 'B3'
+
+
+matrix_sheet('3_Region_Feature_abs', 'Region x Feature — Mean |SHAP| (Test Set 2018-2022)', reg_abs[rank_labels], 4)
+matrix_sheet('4_Region_Feature_pct', 'Region x Feature — SHAP Contribution % (Test Set 2018-2022)', reg_pct[rank_labels], 2, '375623', '538135')
+matrix_sheet('5_Region_Group_abs', 'Region x Group — Mean |SHAP| (Test Set 2018-2022)', reg_grp_abs, 4, w=18, hh=22)
+matrix_sheet('6_Region_Group_pct', 'Region x Group — SHAP Contribution % (Test Set 2018-2022)', reg_grp_pct, 2, '375623', '538135', 18, 22)
+
+pct_c = [fn + '_pct' for fn in feat_names]
+ws = new_sheet(wb, '7_Country_SHAP', 'Country-Level Mean SHAP (Test Set 2018-2022)', 2 + 2 * len(feat_names),
+               [COUNTRY_COL, REGION_COL] + [f'{fn} SHAP' for fn in feat_names] + [f'{fn} %' for fn in feat_names], hheight=55)
+cs = ctry_mean.sort_values([REGION_COL, COUNTRY_COL]).reset_index(drop=True)
+fill_rows(ws, [[r[COUNTRY_COL], r[REGION_COL]] + [round(r[fn], 5) for fn in feat_names] + [round(r[p], 3) for p in pct_c]
+               for _, r in cs.iterrows()], row_h=14)
+widths(ws, [25, 20] + [14] * (2 * len(feat_names))); ws.freeze_panes = 'C3'
+
+ws = new_sheet(wb, '8_Temporal_SHAP', 'Year-Level Mean SHAP (Test Period 2018-2022)', 1 + 2 * len(feat_names),
+               [YEAR_COL] + [f'{fn} SHAP' for fn in feat_names] + [f'{fn} %' for fn in feat_names], hheight=55)
+fill_rows(ws, [[int(r[YEAR_COL])] + [round(r[fn], 5) for fn in feat_names] + [round(r[p], 3) for p in pct_c]
+               for _, r in yr_mean.iterrows()], alt_a='EBF5FB')
+widths(ws, [10] + [14] * (2 * len(feat_names))); ws.freeze_panes = 'B3'
+
+raw_df = test_df[[COUNTRY_COL, REGION_COL, YEAR_COL]].copy()
+for i, fn in enumerate(feat_names): raw_df[fn] = shap_vals[:, i]
+raw_df = raw_df.sort_values([REGION_COL, COUNTRY_COL, YEAR_COL]).reset_index(drop=True)
+ws = new_sheet(wb, '9_RawSHAP_Test', 'Raw Signed SHAP Values — Test Observations (2018-2022)', 3 + len(feat_names),
+               [COUNTRY_COL, REGION_COL, YEAR_COL] + feat_names, hheight=55)
+fill_rows(ws, [[r[COUNTRY_COL], r[REGION_COL], int(r[YEAR_COL])] + [round(r[fn], 5) for fn in feat_names]
+               for _, r in raw_df.iterrows()], row_h=13, sz=10)
+widths(ws, [25, 20, 8] + [14] * len(feat_names)); ws.freeze_panes = 'D3'
+
+ws_fig = wb.create_sheet('10_Figures'); ws_fig.sheet_view.showGridLines = False
+ws_fig.merge_cells('A1:B1'); ws_fig['A1'] = 'Publication Figures — Main and Supporting'
+ap(ws_fig['A1'], SF(True, 13, 'FFFFFF'), FF('1F4E79'), CA)
+for fp, lbl, row in [(p_main, 'Main Figure — A/B/C/D', 3), (p_s1, 'S1: Beeswarm', 55), (p_s2, 'S2: Dependence', 115),
+                     (p_s3, 'S3', 195), (p_s4, 'S4', 240), (p_s5, 'S5', 285), (p_s6, 'S6', 325),
+                     (p_s8, 'S8: Country heatmap', 365), (p_s10, 'S10', 440), (p_s11, 'S11', 490)]:
+    ap(ws_fig.cell(row - 1, 1, lbl), SF(True, 12, '1F4E79'), FF('DDEBF7'), CLA)
+    if fp.exists():
+        img = XLImage(str(fp)); img.width, img.height = 1000, 620; ws_fig.add_image(img, f'A{row}')
+ws_fig.column_dimensions['A'].width = 130
+
+excel_out = OUT_DIR / 'RF_SHAP_Results.xlsx'
+wb.save(excel_out)
+print(f"DONE\n  Main figure: {p_main}\n  Supporting : {SUPP_DIR}\n  Excel      : {excel_out}")

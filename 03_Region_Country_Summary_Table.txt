@@ -1,0 +1,9 @@
+"""Table of countries per WHO region."""
+from config import load_data, OUT_DIR
+
+df = load_data()
+t = df.groupby("Region")["Country"].agg(lambda x: ", ".join(sorted(set(x)))).reset_index()
+t["No_of_Countries"] = t["Country"].apply(lambda x: len(x.split(", ")))
+t.columns = ["Region", "Countries", "No_of_Countries"]
+t.to_excel(OUT_DIR / "Region_Summary_Table.xlsx", index=False)
+print("Region summary table saved")

@@ -1,0 +1,210 @@
+"""Model comparison v2 (panel-aware): ML on tabular rows + lag features; DL (BiLSTM, Temporal CNN,
+Transformer) on per-country 5-year sequences. Train 1990-2017 / test 2018-2022."""
+import os, warnings
+import numpy as np
+import pandas as pd
+import lightgbm as lgb
+os.environ['TF_CPP_MIN_LOG_LEVEL'] = '3'
+import tensorflow as tf
+from tensorflow import keras
+from tensorflow.keras import layers, Model
+from xgboost import XGBRegressor
+from lightgbm import LGBMRegressor
+from sklearn.ensemble import RandomForestRegressor
+from sklearn.model_selection import KFold
+from sklearn.preprocessing import StandardScaler
+from sklearn.metrics import mean_squared_error, mean_absolute_error
+from config import load_data, OUT_DIR, TARGET as target, PREDICTORS as predictors, COUNTRY_COL as country_col, YEAR_COL as year_col
+from excel_utils import write_comparison_excel
+
+warnings.filterwarnings('ignore')
+tf.random.set_seed(42); np.random.seed(42)
+
+df = load_data()
+df = df[[country_col, year_col, target] + predictors].copy().sort_values([country_col, year_col]).reset_index(drop=True)
+for c in predictors:
+    df[c] = df.groupby(country_col)[c].transform(lambda x: x.ffill().bfill())
+df[predictors] = df[predictors].fillna(df[predictors].median())
+df = df[df[target].notna()].reset_index(drop=True)
+print(f"Countries: {df[country_col].nunique()} | Years: {df[year_col].min()}-{df[year_col].max()}")
+
+# ---- lag features for ML
+lag_cols = []
+for lag in [1, 2, 3]:
+    for c in predictors + [target]:
+        df[f'{c}_lag{lag}'] = df.groupby(country_col)[c].shift(lag)
+        lag_cols.append(f'{c}_lag{lag}')
+df[f'{target}_roll3'] = df.groupby(country_col)[target].transform(lambda x: x.shift(1).rolling(3, min_periods=1).mean())
+lag_cols.append(f'{target}_roll3')
+ml_features = predictors + lag_cols
+df_ml = df.copy()
+df_ml[ml_features] = df_ml[ml_features].fillna(df_ml[ml_features].median())
+trm, tsm = df_ml[year_col] <= 2017, df_ml[year_col] >= 2018
+X_train_ml, y_train_ml = df_ml.loc[trm, ml_features].values, df_ml.loc[trm, target].values
+X_test_ml, y_test_ml = df_ml.loc[tsm, ml_features].values, df_ml.loc[tsm, target].values
+print(f"ML - train {len(X_train_ml)} | test {len(X_test_ml)}")
+
+# ---- sequences for DL
+SEQ_LEN = 5
+scaler_X, scaler_y = StandardScaler(), StandardScaler()
+train_rows = df[df[year_col] <= 2017]
+scaler_X.fit(train_rows[predictors].values); scaler_y.fit(train_rows[[target]].values)
+
+
+def build_sequences(g):
+    g = g.sort_values(year_col).reset_index(drop=True)
+    Xs, ys, yrs = scaler_X.transform(g[predictors].values), scaler_y.transform(g[[target]].values).ravel(), g[year_col].values
+    out = {'tr': ([], []), 'ts': ([], [])}
+    for i in range(SEQ_LEN, len(g)):
+        k = 'tr' if yrs[i] <= 2017 else 'ts' if yrs[i] >= 2018 else None
+        if k:
+            out[k][0].append(Xs[i - SEQ_LEN:i]); out[k][1].append(ys[i])
+    return out
+
+
+Xtr_l, ytr_l, Xts_l, yts_l = [], [], [], []
+for _, grp in df.groupby(country_col):
+    o = build_sequences(grp)
+    if o['tr'][0]: Xtr_l.append(np.array(o['tr'][0])); ytr_l.append(np.array(o['tr'][1]))
+    if o['ts'][0]: Xts_l.append(np.array(o['ts'][0])); yts_l.append(np.array(o['ts'][1]))
+X_train_dl, y_train_dl = np.concatenate(Xtr_l), np.concatenate(ytr_l)
+X_test_dl, y_test_dl = np.concatenate(Xts_l), np.concatenate(yts_l)
+y_test_dl_orig = scaler_y.inverse_transform(y_test_dl.reshape(-1, 1)).ravel()
+y_train_dl_orig = scaler_y.inverse_transform(y_train_dl.reshape(-1, 1)).ravel()
+print(f"DL - train seqs {X_train_dl.shape} | test seqs {X_test_dl.shape}")
+n_feat, seq_len = len(predictors), SEQ_LEN
+
+
+def build_lstm():
+    inp = layers.Input(shape=(seq_len, n_feat))
+    x = layers.Bidirectional(layers.LSTM(128, return_sequences=True, dropout=0.2, recurrent_dropout=0.1))(inp)
+    x = layers.Bidirectional(layers.LSTM(64, dropout=0.2, recurrent_dropout=0.1))(x)
+    x = layers.Dropout(0.2)(layers.Dense(64, activation='relu')(x))
+    out = layers.Dense(1)(layers.Dense(32, activation='relu')(x))
+    m = Model(inp, out, name='BiLSTM'); m.compile(optimizer=keras.optimizers.Adam(1e-3), loss='mse'); return m
+
+
+def build_tcn():
+    inp = layers.Input(shape=(seq_len, n_feat)); x = inp; filters = 64
+    for d in [1, 2, 4]:
+        skip = x
+        x = layers.Conv1D(filters, 2, dilation_rate=d, padding='causal', activation='relu')(x)
+        x = layers.Conv1D(filters, 2, dilation_rate=d, padding='causal', activation='relu')(x)
+        x = layers.SpatialDropout1D(0.1)(x)
+        if skip.shape[-1] != filters:
+            skip = layers.Conv1D(filters, 1, padding='same')(skip)
+        x = layers.LayerNormalization()(layers.Add()([x, skip]))
+    x = layers.Dropout(0.2)(layers.Dense(64, activation='relu')(layers.GlobalAveragePooling1D()(x)))
+    m = Model(inp, layers.Dense(1)(x), name='TCN'); m.compile(optimizer=keras.optimizers.Adam(1e-3), loss='mse'); return m
+
+
+def build_transformer():
+    inp = layers.Input(shape=(seq_len, n_feat))
+    pos_emb = layers.Embedding(input_dim=seq_len, output_dim=n_feat)
+    x = inp + pos_emb(tf.range(0, seq_len))
+    for _ in range(2):
+        a = layers.MultiHeadAttention(num_heads=4, key_dim=max(1, n_feat // 4), dropout=0.1)(x, x)
+        x = layers.LayerNormalization(epsilon=1e-6)(x + a)
+        ff = layers.Dropout(0.1)(layers.Dense(n_feat)(layers.Dense(128, activation='relu')(x)))
+        x = layers.LayerNormalization(epsilon=1e-6)(x + ff)
+    x = layers.Dropout(0.2)(layers.Dense(64, activation='relu')(layers.GlobalAveragePooling1D()(x)))
+    m = Model(inp, layers.Dense(1)(x), name='Transformer'); m.compile(optimizer=keras.optimizers.Adam(5e-4), loss='mse'); return m
+
+
+dl_builders = {'BiLSTM': build_lstm, 'Temporal CNN': build_tcn, 'Transformer': build_transformer}
+
+
+def mape(y_true, y_pred):
+    y_true, y_pred = np.array(y_true), np.array(y_pred); k = y_true != 0
+    return np.mean(np.abs((y_true[k] - y_pred[k]) / y_true[k])) * 100
+
+
+def compute_metrics(y_true, y_pred):
+    return np.sqrt(mean_squared_error(y_true, y_pred)), mean_absolute_error(y_true, y_pred), mape(y_true, y_pred)
+
+
+def bootstrap_ci(y_true, y_pred, n_boot=1000):
+    y_true, y_pred = np.array(y_true), np.array(y_pred); n = len(y_true)
+    b = {'rmse': [], 'mae': [], 'mape': []}
+    for _ in range(n_boot):
+        i = np.random.choice(n, n, replace=True)
+        r, a, p = compute_metrics(y_true[i], y_pred[i]); b['rmse'].append(r); b['mae'].append(a); b['mape'].append(p)
+    return {k: (np.percentile(v, 2.5), np.percentile(v, 97.5)) for k, v in b.items()}
+
+
+def pack(kind, cv, cvci, ts_, tsci):
+    return dict(type=kind, cv_rmse=cv[0], cv_rmse_ci=cvci['rmse'], cv_mae=cv[1], cv_mae_ci=cvci['mae'],
+                cv_mape=cv[2], cv_mape_ci=cvci['mape'], ts_rmse=ts_[0], ts_rmse_ci=tsci['rmse'],
+                ts_mae=ts_[1], ts_mae_ci=tsci['mae'], ts_mape=ts_[2], ts_mape_ci=tsci['mape'])
+
+
+XGB_KW = dict(n_estimators=1000, learning_rate=0.01, max_depth=6, subsample=0.8, colsample_bytree=0.8, min_child_weight=3,
+              reg_alpha=0.05, reg_lambda=1.0, gamma=0.1, random_state=42, verbosity=0, n_jobs=-1)
+LGB_KW = dict(n_estimators=1000, learning_rate=0.01, max_depth=6, num_leaves=31, subsample=0.8, colsample_bytree=0.8,
+              min_child_samples=10, reg_alpha=0.05, reg_lambda=1.0, random_state=42, verbose=-1, n_jobs=-1)
+RF_KW = dict(n_estimators=1000, max_depth=12, min_samples_leaf=3, min_samples_split=6, max_features=0.5, random_state=42, n_jobs=-1)
+
+ml_models = {'XGBoost': lambda: XGBRegressor(early_stopping_rounds=50, **XGB_KW),
+             'Random Forest': lambda: RandomForestRegressor(**RF_KW),
+             'LightGBM': lambda: LGBMRegressor(**LGB_KW)}
+final_models = {'XGBoost': lambda: XGBRegressor(**XGB_KW), 'Random Forest': lambda: RandomForestRegressor(**RF_KW),
+                'LightGBM': lambda: LGBMRegressor(**LGB_KW)}
+
+kf = KFold(n_splits=5, shuffle=True, random_state=42)
+results = {}
+
+print("\nML: 5-fold CV")
+for name, make in ml_models.items():
+    print(" ", name)
+    oof = np.zeros(len(y_train_ml))
+    for tr_i, va_i in kf.split(X_train_ml):
+        model = make()
+        Xtr, Xva, ytr, yva = X_train_ml[tr_i], X_train_ml[va_i], y_train_ml[tr_i], y_train_ml[va_i]
+        if name == 'XGBoost':
+            model.fit(Xtr, ytr, eval_set=[(Xva, yva)], verbose=False)
+        elif name == 'LightGBM':
+            model.fit(Xtr, ytr, eval_set=[(Xva, yva)], callbacks=[lgb.early_stopping(50, verbose=False), lgb.log_evaluation(-1)])
+        else:
+            model.fit(Xtr, ytr)
+        oof[va_i] = model.predict(Xva)
+    final = final_models[name]().fit(X_train_ml, y_train_ml)
+    pred = final.predict(X_test_ml)
+    results[name] = pack('ML', compute_metrics(y_train_ml, oof), bootstrap_ci(y_train_ml, oof),
+                         compute_metrics(y_test_ml, pred), bootstrap_ci(y_test_ml, pred))
+
+print("\nDL: 5-fold CV on sequences")
+cbs = lambda: [keras.callbacks.EarlyStopping(patience=15, restore_best_weights=True),
+               keras.callbacks.ReduceLROnPlateau(factor=0.5, patience=7)]
+for name, builder in dl_builders.items():
+    print(" ", name)
+    oof_sc = np.zeros(len(y_train_dl))
+    for fold, (tr_i, va_i) in enumerate(kf.split(X_train_dl)):
+        tf.random.set_seed(fold * 10 + 42)
+        m = builder()
+        m.fit(X_train_dl[tr_i], y_train_dl[tr_i], validation_data=(X_train_dl[va_i], y_train_dl[va_i]),
+              epochs=300, batch_size=128, callbacks=cbs(), verbose=0)
+        oof_sc[va_i] = m.predict(X_train_dl[va_i], verbose=0).ravel()
+        keras.backend.clear_session()
+    oof = scaler_y.inverse_transform(oof_sc.reshape(-1, 1)).ravel()
+    tf.random.set_seed(42)
+    mf = builder()
+    mf.fit(X_train_dl, y_train_dl, validation_split=0.10, epochs=400, batch_size=128, callbacks=cbs(), verbose=0)
+    pred = scaler_y.inverse_transform(mf.predict(X_test_dl, verbose=0).reshape(-1, 1)).ravel()
+    keras.backend.clear_session()
+    results[name] = pack('DL', compute_metrics(y_train_dl_orig, oof), bootstrap_ci(y_train_dl_orig, oof),
+                         compute_metrics(y_test_dl_orig, pred), bootstrap_ci(y_test_dl_orig, pred))
+
+order = ['XGBoost', 'Random Forest', 'LightGBM', 'BiLSTM', 'Temporal CNN', 'Transformer']
+best = write_comparison_excel(
+    results, order,
+    title='Model Performance Comparison | ML vs Deep Learning | Temporal Split: Train 1990–2017 / Test 2018–2022',
+    subtitle=(f'Train n={len(X_train_ml):,} obs (ML) / {len(X_train_dl):,} seq (DL) | '
+              f'Test n={len(X_test_ml):,} obs (ML) / {len(X_test_dl):,} seq (DL) | 95% CI bootstrap n=1,000 | window={SEQ_LEN}y'),
+    note=('ML: tabular rows + lag-1/2/3 features + 3-year rolling mean of target. DL: per-country 5-year sequences. '
+          'BiLSTM = 2-layer bidirectional LSTM; Temporal CNN = dilated causal convolutions with residuals; '
+          'Transformer = 2 encoder blocks, 4 heads, learnable positional encoding. OOF = pooled out-of-fold predictions. '
+          'Bold row = best test RMSE.'),
+    out_path=OUT_DIR / "Model_Comparison_ML_DL.xlsx")
+for n in order:
+    r = results[n]
+    print(f"{n:<14s} [{r['type']}] CV RMSE={r['cv_rmse']:.3f} Test RMSE={r['ts_rmse']:.3f}{'  <- BEST' if n == best else ''}")

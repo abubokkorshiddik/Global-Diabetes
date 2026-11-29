@@ -1,0 +1,107 @@
+"""Inequality analysis for 2022:
+ A) world map of the treatment gap (X1 - Y1)
+ B) concentration curves / indices (ranked by GDP per capita, Y12)
+ C) Oaxaca-Blinder decomposition of the rich vs poor prevalence gap."""
+import numpy as np
+import pandas as pd
+import geopandas as gpd
+import matplotlib.pyplot as plt
+import statsmodels.api as sm
+from config import load_data, OUT_DIR, PREDICTORS as features
+
+df = load_data()
+df_2022 = df[df['Year'] == 2022].copy()
+
+# ------------------------------------------------------------ A) map
+WORLD_URL = "https://naturalearth.s3.amazonaws.com/110m_cultural/ne_110m_admin_0_countries.zip"
+map_df = df_2022.copy()
+map_df['treatment_gap'] = map_df['X1'] - map_df['Y1']
+map_df['Country'] = map_df['Country'].replace({
+    'United States': 'United States of America', 'Russian Federation': 'Russia',
+    'Viet Nam': 'Vietnam', 'Iran (Islamic Republic of)': 'Iran',
+    'Bolivia (Plurinational State of)': 'Bolivia', 'Venezuela (Bolivarian Republic of)': 'Venezuela',
+    'Syrian Arab Republic': 'Syria', 'United Republic of Tanzania': 'Tanzania',
+    'Congo': 'Republic of the Congo', 'Democratic Republic of the Congo': 'Democratic Republic of Congo'})
+world = gpd.read_file(WORLD_URL)
+merged = world.merge(map_df, how='left', left_on='NAME', right_on='Country')
+fig, ax = plt.subplots(figsize=(16, 8))
+merged.plot(column='treatment_gap', cmap='RdBu_r', linewidth=0.3, edgecolor='black', legend=True, ax=ax,
+            legend_kwds={'label': 'Treatment Gap (Prevalence − Coverage)', 'shrink': 0.6})
+ax.set_title('Global diabetes treatment gap in 2022', fontsize=14, fontweight='600')
+ax.axis('off'); plt.tight_layout()
+plt.savefig(OUT_DIR / "PanelA_TreatmentGap_Map.png", dpi=600, bbox_inches='tight'); plt.close()
+
+# ------------------------------------------------------------ B) concentration curves
+d = df_2022.dropna(subset=['Y12', 'X1', 'X4', 'X5']).sort_values('Y12').copy()
+weights = d['Population'].values if 'Population' in d.columns else np.ones(len(d))
+cum_w = np.cumsum(weights)
+d['rank'] = (cum_w - 0.5 * weights) / cum_w[-1]
+d['cum_pop'] = cum_w / cum_w[-1]
+
+
+def concentration_curve(y, w):
+    cum_y = np.cumsum(np.array(y) * w)
+    return cum_y / cum_y[-1]
+
+
+def concentration_index(y, r, w):
+    y, r = np.array(y), np.array(r)
+    mean_y = np.average(y, weights=w)
+    cov = np.average((y - mean_y) * (r - np.average(r, weights=w)), weights=w)
+    return 2 * cov / mean_y
+
+
+plt.figure(figsize=(8, 8))
+for col, name in [('X1', 'Both sexes'), ('X4', 'Female'), ('X5', 'Male')]:
+    ci = concentration_index(d[col], d['rank'], weights)
+    plt.plot(d['cum_pop'], concentration_curve(d[col], weights), label=f'{name} (CI={ci:.3f})', linewidth=2.5)
+plt.plot([0, 1], [0, 1], linestyle='--', linewidth=1.5)
+plt.title('Socioeconomic inequality in diabetes prevalence (concentration curves)', fontsize=13, fontweight='600')
+plt.xlabel('Cumulative population share (ranked by GDP per capita)')
+plt.ylabel('Cumulative share of diabetes prevalence')
+plt.legend(frameon=True); plt.grid(alpha=0.3); plt.tight_layout()
+plt.savefig(OUT_DIR / "PanelB_ConcentrationCurves.png", dpi=600, bbox_inches='tight'); plt.close()
+
+# ------------------------------------------------------------ C) Oaxaca-Blinder
+dd = df_2022.dropna(subset=features + ['X1', 'Y12']).copy()
+median_gdp = dd['Y12'].median()
+poor, rich = dd[dd['Y12'] <= median_gdp], dd[dd['Y12'] > median_gdp]
+
+
+def fit_model(data):
+    return sm.OLS(data['X1'], sm.add_constant(data[features])).fit()
+
+
+beta_p, beta_r = fit_model(poor).params.values, fit_model(rich).params.values
+Xbar_p = sm.add_constant(poor[features]).mean().values
+Xbar_r = sm.add_constant(rich[features]).mean().values
+
+delta = poor['X1'].mean() - rich['X1'].mean()
+E = np.sum((Xbar_p - Xbar_r) * beta_r)             # endowments
+Cf = np.sum(Xbar_r * (beta_p - beta_r))            # coefficients
+I = np.sum((Xbar_p - Xbar_r) * (beta_p - beta_r))  # interaction
+print("Total gap:", delta, "| E + C + I:", E + Cf + I)
+
+group_map = {'Healthcare': ['Y1', 'Y2', 'Y3', 'Y21', 'Y22', 'Y23'],
+             'Economic': ['Y12', 'Y13', 'Y14', 'Y15'],
+             'Lifestyle': ['Y5', 'Y6', 'Y9', 'Y10', 'Y11']}
+group_results = {}
+for g, feats in group_map.items():
+    idx = [features.index(f) + 1 for f in feats]  # +1 for constant
+    group_results[g] = (np.sum((Xbar_p[idx] - Xbar_r[idx]) * beta_r[idx])
+                        + np.sum(Xbar_r[idx] * (beta_p[idx] - beta_r[idx]))
+                        + np.sum((Xbar_p[idx] - Xbar_r[idx]) * (beta_p[idx] - beta_r[idx])))
+group_results['Unexplained'] = delta - sum(group_results.values())
+
+labels, values = list(group_results.keys()), list(group_results.values())
+cumulative = np.cumsum([0] + values[:-1])
+plt.figure(figsize=(10, 6))
+colors = ['#1a56db', '#0e9f6e', '#e3a008', '#e02424']
+for i in range(len(values)):
+    plt.bar(labels[i], values[i], bottom=cumulative[i], color=colors[i % 4], alpha=0.85)
+plt.axhline(0, linestyle='--', linewidth=1)
+plt.title('Oaxaca–Blinder decomposition of diabetes inequality (rich vs poor)', fontsize=13, fontweight='600')
+plt.ylabel('Contribution to prevalence gap'); plt.xticks(rotation=25); plt.tight_layout()
+plt.savefig(OUT_DIR / "PanelC_Oaxaca.png", dpi=600, bbox_inches='tight'); plt.close()
+pd.Series(group_results, name="Contribution").to_csv(OUT_DIR / "Oaxaca_group_contributions.csv")
+print("Inequality figures saved.")

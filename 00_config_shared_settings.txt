@@ -1,0 +1,26 @@
+"""Shared configuration. Edit here (or set environment variables) instead of editing every script."""
+import os
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+DATA_PATH = Path(os.environ.get("DIABETES_DATA", ROOT / "data" / "Diabetes_Dataset.xlsx"))
+OUT_DIR = Path(os.environ.get("DIABETES_OUT", ROOT / "results"))
+OUT_DIR.mkdir(parents=True, exist_ok=True)
+
+SHEET = "Data1"            # main analysis sheet
+MISSING_SHEET = "missing"  # sheet used by the missing-data audit
+
+TARGET = "X1"              # diabetes prevalence, 18+, both sexes
+COUNTRY_COL, YEAR_COL, REGION_COL = "Country", "Year", "Region"
+INDICATORS = ["X1", "X2", "X3", "X4", "X5", "X6"]
+
+# Predictors used in the ML models (Y4 obesity, Y16 poverty, Y19 agriculture excluded)
+PREDICTORS = ['Y1', 'Y2', 'Y3', 'Y5', 'Y6', 'Y7', 'Y8', 'Y9', 'Y10', 'Y11',
+              'Y12', 'Y13', 'Y14', 'Y15', 'Y17', 'Y18', 'Y20', 'Y21', 'Y22', 'Y23']
+
+TRAIN_END, TEST_START = 2017, 2018  # temporal split
+
+
+def load_data(sheet=SHEET):
+    import pandas as pd
+    return pd.read_excel(DATA_PATH, sheet_name=sheet)

@@ -1,0 +1,38 @@
+"""Multicollinearity (VIF) for three sex-specific treatment-coverage scenarios.
+Y1 = both sexes, Y2 = female, Y3 = male (only one kept per scenario).
+Run 1: all other variables.  Run 2: additionally exclude Y4, Y16, Y19."""
+import pandas as pd
+from statsmodels.stats.outliers_influence import variance_inflation_factor
+from config import load_data, OUT_DIR
+
+df = load_data()
+ALL_Y = [f"Y{i}" for i in range(1, 24)]
+
+
+def calculate_vif(dataframe):
+    X = dataframe.dropna().copy()
+    X["Intercept"] = 1
+    out = pd.DataFrame({
+        "Variable": X.columns,
+        "VIF": [variance_inflation_factor(X.values, i) for i in range(X.shape[1])],
+    })
+    out = out[out["Variable"] != "Intercept"]
+    return out.sort_values("VIF", ascending=False)
+
+
+def run(exclude, out_name):
+    base = [y for y in ALL_Y if y not in exclude]
+    scenarios = {
+        "Both_Model":   [y for y in base if y not in ("Y2", "Y3")],  # keep Y1
+        "Male_Model":   [y for y in base if y not in ("Y1", "Y2")],  # keep Y3
+        "Female_Model": [y for y in base if y not in ("Y1", "Y3")],  # keep Y2
+    }
+    with pd.ExcelWriter(OUT_DIR / out_name) as writer:
+        for sheet, cols in scenarios.items():
+            calculate_vif(df[cols]).to_excel(writer, sheet_name=sheet, index=False)
+    print("Saved", OUT_DIR / out_name)
+
+
+if __name__ == "__main__":
+    run(exclude=[], out_name="VIF_results.xlsx")
+    run(exclude=["Y16", "Y19", "Y4"], out_name="VIF_results_updated.xlsx")

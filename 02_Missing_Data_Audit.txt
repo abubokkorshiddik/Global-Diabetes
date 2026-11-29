@@ -1,0 +1,103 @@
+"""Missing-data audit by variable, year, country and region (4 figures + 3 CSV tables)."""
+import warnings
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+from config import load_data, OUT_DIR, MISSING_SHEET, YEAR_COL, COUNTRY_COL, REGION_COL
+
+warnings.filterwarnings("ignore")
+try:
+    import missingno as msno
+    HAS_MSNO = True
+except ImportError:
+    HAS_MSNO = False
+    print("[INFO] missingno not installed - using country heatmap instead.")
+
+ID_COLS = [REGION_COL, COUNTRY_COL, YEAR_COL]
+HIGH, LOW = 30, 5
+PALETTE = {"header": "#534AB7", "low": "#1D9E75", "mid": "#EF9F27",
+           "high": "#E24B4A", "bar": "#7F77DD", "grid": "#E8E8E8"}
+
+df = load_data(MISSING_SHEET)
+print(f"Dataset shape: {df.shape[0]:,} rows x {df.shape[1]} columns")
+analytic_cols = [c for c in df.columns if c not in ID_COLS]
+numeric_df = df[analytic_cols].apply(pd.to_numeric, errors="coerce")
+missing_cells = numeric_df.isnull().sum().sum()
+overall = missing_cells / numeric_df.size * 100
+print(f"Total missing %: {overall:.2f}")
+
+# Per variable
+miss_var = (numeric_df.isnull().sum() / len(numeric_df) * 100).sort_values(ascending=False)
+miss_var_df = pd.DataFrame({
+    "Variable": miss_var.index,
+    "Missing_N": numeric_df.isnull().sum()[miss_var.index].values,
+    "Missing_pct": miss_var.values.round(2),
+    "Status": pd.cut(miss_var.values, bins=[-1, LOW, HIGH, 100],
+                     labels=["Clean (<5%)", "Moderate (5-30%)", "High (>30%)"]),
+})
+
+
+def grouped_missing(col):
+    return df.groupby(col)[analytic_cols].apply(
+        lambda g: g.apply(pd.to_numeric, errors="coerce").isnull().mean().mean() * 100
+    ).reset_index()
+
+
+miss_year = grouped_missing(YEAR_COL)
+miss_country = grouped_missing(COUNTRY_COL)
+miss_country.columns = [COUNTRY_COL, "Missing_pct"]
+miss_country = miss_country.sort_values("Missing_pct", ascending=False)
+miss_region = grouped_missing(REGION_COL)
+miss_region.columns = [REGION_COL, "Missing_pct"]
+
+plt.rcParams.update({"font.family": "sans-serif", "axes.spines.top": False,
+                     "axes.spines.right": False, "axes.grid": True,
+                     "grid.color": PALETTE["grid"]})
+
+# Fig 1: by variable
+fig1, ax1 = plt.subplots(figsize=(8, 6))
+colors = [PALETTE["high"] if v > HIGH else PALETTE["mid"] if v > LOW else PALETTE["low"]
+          for v in miss_var_df["Missing_pct"]]
+ax1.barh(miss_var_df["Variable"], miss_var_df["Missing_pct"], color=colors)
+ax1.invert_yaxis()
+ax1.set_title("Missing data by variable", loc="left")
+fig1.savefig(OUT_DIR / "fig1_variable.png", dpi=300, bbox_inches="tight")
+plt.close(fig1)
+
+# Fig 2: over time
+fig2, ax2 = plt.subplots(figsize=(8, 4))
+ax2.plot(miss_year[YEAR_COL], miss_year.iloc[:, 1], color=PALETTE["header"], marker="o")
+ax2.set_title("Missing data over time", loc="left")
+fig2.savefig(OUT_DIR / "fig2_year.png", dpi=300, bbox_inches="tight")
+plt.close(fig2)
+
+# Fig 3: region x variable
+pivot_region = df.groupby(REGION_COL)[analytic_cols].apply(lambda g: g.isnull().mean() * 100)
+fig3, ax3 = plt.subplots(figsize=(8, 5))
+im = ax3.imshow(pivot_region.values, cmap="YlOrBr", aspect="auto")
+ax3.set_title("Region vs variable missingness", loc="left")
+fig3.colorbar(im)
+fig3.savefig(OUT_DIR / "fig3_region.png", dpi=300, bbox_inches="tight")
+plt.close(fig3)
+
+# Fig 4: matrix (missingno) or country heatmap
+if HAS_MSNO:
+    fig4, ax4 = plt.subplots(figsize=(8, 6))
+    msno.matrix(numeric_df.sample(min(500, len(numeric_df))), ax=ax4)
+    ax4.set_title("Missing structure matrix", loc="left")
+    fig4.savefig(OUT_DIR / "fig4_matrix.png", dpi=300, bbox_inches="tight")
+else:
+    top40 = miss_country.head(40)[COUNTRY_COL]
+    pivot_country = df[df[COUNTRY_COL].isin(top40)].groupby(COUNTRY_COL)[analytic_cols].apply(
+        lambda g: g.isnull().mean() * 100)
+    fig4, ax4 = plt.subplots(figsize=(8, 6))
+    im = ax4.imshow(pivot_country.values, cmap="YlOrBr", aspect="auto")
+    ax4.set_title("Country missingness (top 40)", loc="left")
+    fig4.colorbar(im)
+    fig4.savefig(OUT_DIR / "fig4_country.png", dpi=300, bbox_inches="tight")
+plt.close(fig4)
+
+miss_var_df.to_csv(OUT_DIR / "variable_summary.csv", index=False)
+miss_country.to_csv(OUT_DIR / "country_summary.csv", index=False)
+miss_region.to_csv(OUT_DIR / "region_summary.csv", index=False)
+print("Saved outputs to:", OUT_DIR, "| Overall missing:", round(overall, 2), "%")

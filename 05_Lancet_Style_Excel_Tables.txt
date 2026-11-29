@@ -1,0 +1,107 @@
+"""Lancet-style formatted Excel tables (epidemiology, temporal, inequality)."""
+import pandas as pd
+from openpyxl import Workbook
+from openpyxl.styles import Font, PatternFill, Alignment
+from openpyxl.utils.dataframe import dataframe_to_rows
+from config import load_data, OUT_DIR, INDICATORS as cols
+
+df = load_data()
+
+g = pd.DataFrame()
+for c in cols:
+    g.loc[c, "Mean ± SD"] = f"{df[c].mean():.2f} ± {df[c].std():.2f}"
+    g.loc[c, "Median"] = df[c].median()
+    g.loc[c, "Q1–Q3"] = f"{df[c].quantile(0.25):.2f}–{df[c].quantile(0.75):.2f}"
+    g.loc[c, "Min–Max"] = f"{df[c].min():.2f}–{df[c].max():.2f}"
+
+regional = df.groupby("Region")[cols].mean().round(2)
+yearly = df.groupby("Year")[cols].mean().reset_index()
+cm = df.groupby("Country")[cols].mean().mean(axis=1)
+top5, bottom5 = cm.sort_values(ascending=False).head(5), cm.sort_values().head(5)
+ranking = pd.DataFrame({"Top 5 Countries": top5.index, "Top Value": top5.values,
+                        "Bottom 5 Countries": bottom5.index, "Bottom Value": bottom5.values})
+
+df["Age_gap_18_30"] = df["X2"] - df["X1"]
+df["Age_gap_female"] = df["X4"] - df["X3"]
+df["Age_gap_male"] = df["X6"] - df["X5"]
+df["Gender_gap_18+"] = df["X5"] - df["X4"]
+df["Gender_gap_30+"] = df["X6"] - df["X3"]
+gap_cols = ["Age_gap_18_30", "Age_gap_female", "Age_gap_male", "Gender_gap_18+", "Gender_gap_30+"]
+gap_summary = df[gap_cols].describe().T
+gap_region = df.groupby("Region")[gap_cols].mean().round(2)
+
+header_fill = PatternFill(start_color="1F4E79", end_color="1F4E79", fill_type="solid")
+region_fill = PatternFill(start_color="D9E1F2", end_color="D9E1F2", fill_type="solid")
+bold_font = Font(bold=True, color="FFFFFF")
+region_bold = Font(bold=True)
+center = Alignment(horizontal="center", vertical="center")
+
+
+def style_sheet(ws):
+    for row in ws.iter_rows():
+        for cell in row:
+            cell.alignment = center
+
+
+def style_header_row(ws, row_idx=None):
+    row = ws[row_idx or ws.max_row]
+    for cell in row:
+        cell.fill, cell.font = header_fill, bold_font
+
+
+wb = Workbook()
+
+# Sheet 1: global + regional
+ws1 = wb.active
+ws1.title = "Table 1 Epidemiology"
+ws1.append(["X Variable", "Mean ± SD", "Median", "Q1–Q3", "Min–Max"])
+style_header_row(ws1, 1)
+for idx, row in g.iterrows():
+    ws1.append([idx] + list(row.values))
+ws1.append([])
+ws1.append(["Regional Summary"])
+ws1.append(list(regional.columns))
+style_header_row(ws1)
+for idx, row in regional.iterrows():
+    ws1.append([idx] + list(row.values))
+for r in ws1.iter_rows(min_row=ws1.max_row - len(regional) + 1, max_row=ws1.max_row):
+    r[0].font = region_bold
+    for c in r:
+        c.fill = region_fill
+style_sheet(ws1)
+
+# Sheet 2: yearly + ranking
+ws2 = wb.create_sheet("Table 2 Temporal")
+ws2.append(yearly.columns.tolist())
+style_header_row(ws2, 1)
+for row in dataframe_to_rows(yearly, index=False, header=False):
+    ws2.append(row)
+ws2.append([])
+ws2.append(["Country Ranking"])
+ws2.append(list(ranking.columns))
+style_header_row(ws2)
+for row in dataframe_to_rows(ranking, index=False, header=False):
+    ws2.append(row)
+style_sheet(ws2)
+
+# Sheet 3: gaps
+ws3 = wb.create_sheet("Table 3 Inequality")
+ws3.append(["Indicator"] + list(gap_summary.columns))
+style_header_row(ws3, 1)
+for idx, row in gap_summary.iterrows():
+    ws3.append([idx] + list(row.values))
+ws3.append([])
+ws3.append(["Regional Gap Summary"])
+ws3.append(list(gap_region.columns))
+style_header_row(ws3)
+for idx, row in gap_region.iterrows():
+    ws3.append([idx] + list(row.values))
+for r in ws3.iter_rows(min_row=ws3.max_row - len(gap_region) + 1, max_row=ws3.max_row):
+    r[0].font = region_bold
+    for c in r:
+        c.fill = region_fill
+style_sheet(ws3)
+
+out = OUT_DIR / "Diabetes_Lancet_Style_Table.xlsx"
+wb.save(out)
+print("Saved:", out)
