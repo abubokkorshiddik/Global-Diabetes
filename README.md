@@ -76,6 +76,4 @@ Y4, Y16, Y19 are excluded from predictive models. Please verify against your cod
 - Map country names are matched manually; unmatched countries show as "No data".
 - Seeds are fixed (42); results may vary slightly across library versions/hardware.
 
-## License / citation
-Add your citation and a license (e.g. MIT for code). Do not upload the dataset unless you may redistribute it.
 
