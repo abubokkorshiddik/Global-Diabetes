@@ -1,0 +1,572 @@
+"""
+REVIEWER-REVISION PIPELINE (seed = 42) - run in one cell
+STEP 1  Training-only preprocessing audit (leakage, train-only VIF, 2022 carry-forward check)
+STEP 2  Holdout accuracy of all models incl. SHAP model (19 covariates), refit WITHOUT treatment,
+        lags-only + persistence benchmarks, leaky vs leak-free preprocessing, Table S7 spec
+STEP 3  Grouped-by-country CV vs shuffled CV; rolling-origin validation
+STEP 4  SHAP + grouped permutation importance by domain (full vs refit without treatment; by region)
+STEP 5  Recursive backtest of projection models, benchmarks, prediction intervals, 2023-2040 forecasts
+STEP 6  Population weighting (needs POP_FILE with columns Country, Year, Population)
+"""
+
+# ====================== SETTINGS (change only these) ======================
+FAST = True        # True = quick test run, False = full run (slow)
+STEPS = [1, 2, 3, 4, 5, 6]
+POP_FILE = None    # or r"J:\Research\Research\database\population.csv"
+FILE_PATH = r"J:\Research\Research\database\Diabetes_Dataset.xlsx"
+OUT_DIR = r"J:\Research\Research\database\results"
+# ==========================================================================
+
+import os, sys, warnings
+from pathlib import Path
+import numpy as np
+import pandas as pd
+from sklearn.ensemble import RandomForestRegressor
+from sklearn.model_selection import GroupKFold, KFold
+from sklearn.metrics import mean_squared_error, mean_absolute_error, r2_score
+
+warnings.filterwarnings("ignore")
+SEED = 42
+DATA_PATH = Path(os.environ.get("DIABETES_DATA", FILE_PATH))
+OUT = Path(os.environ.get("DIABETES_OUT", OUT_DIR)) / "revision"
+OUT.mkdir(parents=True, exist_ok=True)
+
+C, Y, R, TARGET = "Country", "Year", "Region", "X1"
+TRAIN_END, TEST_START, LAST_OBS = 2017, 2018, 2022
+ALL_Y = [f"Y{i}" for i in range(1, 24)]
+EXCLUDED = ["Y4", "Y16", "Y19"]                       # removed after VIF screening
+COV20 = [v for v in ALL_Y if v not in EXCLUDED]       # includes Y1, Y2, Y3
+COV19 = [v for v in COV20 if v != "Y1"]               # SHAP model covariates
+TREAT = ["Y1", "Y2", "Y3"]
+COV_NOTREAT = [v for v in COV20 if v not in TREAT]
+DOMAINS = {"Treatment": ["Y1", "Y2", "Y3"], "Healthcare": ["Y21", "Y22", "Y23"],
+           "Education & social": ["Y13", "Y15", "Y18"], "Metabolic": ["Y5", "Y6", "Y7", "Y8"],
+           "Lifestyle": ["Y9", "Y10", "Y11"], "Demographic": ["Y17", "Y20"], "Economic": ["Y12", "Y14"]}
+
+ALIASES = {  # population-file names -> dataset names
+    "Egypt, Arab Rep.": "Egypt", "Iran, Islamic Rep.": "Iran (Islamic Republic of)", "Turkiye": "Türkiye",
+    "Turkey": "Türkiye", "Korea, Rep.": "Republic of Korea", "Korea, Dem. People's Rep.": "Democratic People's Republic of Korea",
+    "Vietnam": "Viet Nam", "Venezuela, RB": "Venezuela (Bolivarian Republic of)", "Venezuela": "Venezuela (Bolivarian Republic of)",
+    "Bolivia": "Bolivia (Plurinational State of)", "Tanzania": "United Republic of Tanzania",
+    "Congo, Dem. Rep.": "Democratic Republic of the Congo", "Congo, Rep.": "Congo", "Cote d'Ivoire": "Cote d'Ivoire",
+    "Côte d'Ivoire": "Cote d'Ivoire", "Gambia, The": "Gambia", "Bahamas, The": "Bahamas", "Yemen, Rep.": "Yemen",
+    "Syria": "Syrian Arab Republic", "Lao PDR": "Lao People's Democratic Republic", "Laos": "Lao People's Democratic Republic",
+    "Micronesia, Fed. Sts.": "Micronesia (Federated States of)", "Moldova": "Republic of Moldova",
+    "Netherlands": "Netherlands (Kingdom of the)", "United States": "United States of America",
+    "United Kingdom": "United Kingdom of Great Britain and Northern Ireland", "Slovak Republic": "Slovakia",
+    "Kyrgyz Republic": "Kyrgyzstan", "St. Kitts and Nevis": "Saint Kitts and Nevis", "St. Lucia": "Saint Lucia",
+    "St. Vincent and the Grenadines": "Saint Vincent and the Grenadines", "Czech Republic": "Czechia",
+    "West Bank and Gaza": "occupied Palestinian territory, including east Jerusalem",
+    "Russia": "Russian Federation", "Cape Verde": "Cabo Verde", "Swaziland": "Eswatini", "Brunei": "Brunei Darussalam",
+}
+
+LABELS = {
+    "X1": "Diabetes prevalence 18+, both sexes", "X2": "Diabetes prevalence 30+, both sexes",
+    "X3": "Diabetes prevalence 30+, female", "X4": "Diabetes prevalence 18+, female",
+    "X5": "Diabetes prevalence 18+, male", "X6": "Diabetes prevalence 30+, male",
+    "Y1": "Treatment coverage, both sexes", "Y2": "Treatment coverage, female", "Y3": "Treatment coverage, male",
+    "Y4": "Obesity (BMI>=30) %", "Y5": "Overweight (BMI>=25) %", "Y6": "Underweight (BMI<18) %",
+    "Y7": "Mean non-HDL cholesterol", "Y8": "Mean HDL cholesterol", "Y9": "Insufficient physical activity %",
+    "Y10": "Alcohol per capita (litres)", "Y11": "Kilocalories per person per day", "Y12": "GDP per capita (US$)",
+    "Y13": "Adult literacy rate %", "Y14": "Unemployment %", "Y15": "Tertiary school enrolment %",
+    "Y16": "Poverty headcount ($3.00/day) %", "Y17": "Urban population %", "Y18": "Undernourishment %",
+    "Y19": "Agriculture value added % GDP", "Y20": "Access to electricity %", "Y21": "Health expenditure per capita (US$)",
+    "Y22": "Hospital beds per 1,000", "Y23": "Medical doctors per 10,000"}
+
+
+def codebook():
+    dom = {v: d for d, vs in DOMAINS.items() for v in vs}
+    dom.update({"Y4": "Metabolic", "Y16": "Economic", "Y19": "Demographic"})
+    rows = []
+    for k, lab in LABELS.items():
+        role = ("Outcome (primary)" if k == "X1" else "Outcome (descriptive)" if k.startswith("X")
+                else "Excluded after VIF" if k in EXCLUDED else "Covariate (dropped in treatment-refit analysis)" if k in TREAT
+                else "Covariate")
+        rows.append(dict(Code=k, Label=lab, Domain=dom.get(k, "Outcome"), Role=role,
+                         In_SHAP_model_19=k in COV19, In_performance_models_20=k in COV20))
+    return pd.DataFrame(rows)
+
+
+TABLES = {}   # sheet name -> DataFrame
+CTX = {}      # objects shared between steps
+
+
+# ------------------------------------------------------------------ helpers
+def save_table(name, df):
+    TABLES[name[:31]] = df
+    print(f"  [table] {name}: {df.shape}")
+
+
+def metrics(y, p):
+    y, p = np.asarray(y, float), np.asarray(p, float)
+    nz = y != 0
+    return dict(RMSE=float(np.sqrt(mean_squared_error(y, p))), MAE=float(mean_absolute_error(y, p)),
+                MAPE=float(np.mean(np.abs((y[nz] - p[nz]) / y[nz])) * 100), R2=float(r2_score(y, p)))
+
+
+def wrmse(y, p, w):
+    y, p, w = map(lambda a: np.asarray(a, float), (y, p, w))
+    return float(np.sqrt(np.sum(w * (y - p) ** 2) / np.sum(w)))
+
+
+def cluster_ci(y, p, groups, n_boot):
+    """95% CI by resampling COUNTRIES (rows of one country are not independent)."""
+    rng = np.random.default_rng(SEED)
+    y, p, groups = np.asarray(y, float), np.asarray(p, float), np.asarray(groups)
+    idx = {g: np.where(groups == g)[0] for g in np.unique(groups)}
+    keys = list(idx)
+    out = {k: [] for k in ("RMSE", "MAE", "MAPE", "R2")}
+    for _ in range(n_boot):
+        ii = np.concatenate([idx[keys[j]] for j in rng.integers(0, len(keys), len(keys))])
+        m = metrics(y[ii], p[ii])
+        for k in out:
+            out[k].append(m[k])
+    return {k: (float(np.percentile(v, 2.5)), float(np.percentile(v, 97.5))) for k, v in out.items()}
+
+
+def result_row(name, y, p, groups, n_boot, **extra):
+    m, ci = metrics(y, p), cluster_ci(y, p, groups, n_boot)
+    row = dict(Model=name, **extra)
+    for k in ("RMSE", "MAE", "MAPE", "R2"):
+        row[k], row[k + "_lo"], row[k + "_hi"] = m[k], ci[k][0], ci[k][1]
+    return row
+
+
+def rf_params(kind, n_trees):
+    if kind == "perf":      # performance model (Table S8)
+        return dict(n_estimators=n_trees, max_depth=12, min_samples_leaf=3, min_samples_split=6, max_features=0.5)
+    if kind == "covonly":   # SHAP model
+        return dict(n_estimators=n_trees, max_depth=10, min_samples_leaf=3, min_samples_split=6, max_features=0.5)
+    return dict(n_estimators=n_trees, max_depth=5, min_samples_leaf=35, min_samples_split=60, max_features=0.35)  # projection
+
+
+def fit_rf(X, y, params, w=None):
+    return RandomForestRegressor(random_state=SEED, n_jobs=-1, **params).fit(X, y, sample_weight=w)
+
+
+# ------------------------------------------------------------------ data + preprocessing
+def load_raw():
+    df = pd.read_excel(DATA_PATH, sheet_name="Data1")
+    return df[[R, C, Y, TARGET] + [v for v in ALL_Y]].sort_values([C, Y]).reset_index(drop=True)
+
+
+def prepare(raw, cutoff, covs=COV20, winsorise=True):
+    """LEAK-FREE preprocessing. Everything learned from data uses years <= cutoff only:
+       forward fill (causal) -> backward fill inside the training window only ->
+       training-window medians -> winsorise at training-window 1st/99th percentiles."""
+    df = raw[[R, C, Y, TARGET] + covs].copy()
+    df[covs] = df.groupby(C)[covs].ffill()
+    tr = df[Y] <= cutoff
+    df.loc[tr, covs] = df.loc[tr].groupby(C)[covs].bfill()
+    med = df.loc[tr, covs].median()
+    df[covs] = df[covs].fillna(med)
+    if winsorise:
+        df[covs] = df[covs].clip(df.loc[tr, covs].quantile(0.01), df.loc[tr, covs].quantile(0.99), axis=1)
+    return df
+
+
+def legacy_prepare(raw, covs=COV20, winsorise=True):
+    """Original (leaky) approach: ffill+bfill over the FULL panel, full-panel medians/quantiles."""
+    df = raw[[R, C, Y, TARGET] + covs].copy()
+    df[covs] = df.groupby(C)[covs].transform(lambda x: x.ffill().bfill())
+    df[covs] = df[covs].fillna(df[covs].median())
+    if winsorise:
+        df[covs] = df[covs].clip(df[covs].quantile(0.01), df[covs].quantile(0.99), axis=1)
+    return df
+
+
+def add_lags(df, covs=COV20):
+    out = df.copy()
+    g = out.groupby(C)
+    for L in (1, 2, 3):
+        out[f"X1_lag{L}"] = g[TARGET].shift(L)
+        for c in covs:
+            out[f"{c}_lag{L}"] = g[c].shift(L)
+    out["X1_roll3"] = g[TARGET].transform(lambda x: x.shift(1).rolling(3, min_periods=1).mean())
+    return out
+
+
+def build_frame(raw, cutoff, prep="leakfree"):
+    df = prepare(raw, cutoff) if prep == "leakfree" else legacy_prepare(raw)
+    df = df.dropna(subset=[TARGET]).reset_index(drop=True)
+    return add_lags(df)
+
+
+def feature_sets():
+    lagc = lambda cols: [f"{c}_lag{L}" for L in (1, 2, 3) for c in cols]
+    xl = [f"X1_lag{L}" for L in (1, 2, 3)] + ["X1_roll3"]
+    return {"M1_lags_only": (xl, "perf"),
+            "M2_cov19_SHAP_model": (COV19, "covonly"),
+            "M3_cov_noTreatment (refit)": (COV_NOTREAT, "covonly"),
+            "M4_cov+lags_performance": (COV20 + lagc(COV20) + xl, "perf"),
+            "M5_cov+lags_noTreatment (refit)": (COV_NOTREAT + lagc(COV_NOTREAT) + xl, "perf")}
+
+
+def split_train_test(frame, cols, cutoff=TRAIN_END, start=TEST_START):
+    tr = frame[frame[Y] <= cutoff].dropna(subset=cols)
+    te = frame[frame[Y] >= start].dropna(subset=cols)
+    return tr, te
+
+
+# ------------------------------------------------------------------ population
+def load_population(path, countries):
+    p = pd.read_excel(path) if str(path).lower().endswith(("xlsx", "xls")) else pd.read_csv(path)
+    p.columns = [c.strip().lower() for c in p.columns]
+    p = p.rename(columns={"country": C, "year": Y, "population": "Population"})[[C, Y, "Population"]]
+    p[C] = p[C].replace(ALIASES)
+    unmatched = sorted(set(countries) - set(p[C]))
+    wide = p.pivot_table(index=C, columns=Y, values="Population", aggfunc="first")
+    wide = wide.reindex(columns=range(1990, 2041)).ffill(axis=1).bfill(axis=1)   # hold last/first value constant
+    long = wide.stack().rename("Population").reset_index()
+    long.columns = [C, Y, "Population"]
+    return long, unmatched
+
+
+def weights_for(df, pop):
+    if pop is None:
+        return None
+    return df[[C, Y]].merge(pop, on=[C, Y], how="left")["Population"].fillna(pop["Population"].median()).values
+
+
+# ================================================================== STEP 1
+def step1(raw, args):
+    print("\nSTEP 1: preprocessing audit")
+    legacy, leakfree = legacy_prepare(raw), prepare(raw, TRAIN_END)
+    test = raw[Y] >= TEST_START
+    rows = []
+    for c in COV20:
+        miss_test = raw[c].isna() & test
+        diff = ~np.isclose(legacy.loc[miss_test, c], leakfree.loc[miss_test, c])
+        rows.append(dict(Variable=c, Missing_total=int(raw[c].isna().sum()),
+                         Missing_in_test_period=int(miss_test.sum()),
+                         Test_cells_whose_imputed_value_differs_legacy_vs_leakfree=int(diff.sum())))
+    save_table("S1a_Leakage_audit", pd.DataFrame(rows))
+
+    from statsmodels.stats.outliers_influence import variance_inflation_factor
+    X = leakfree.loc[leakfree[Y] <= TRAIN_END, COV20].copy()
+    X["const"] = 1.0
+    vif = pd.DataFrame({"Variable": X.columns, "VIF_train_only": [variance_inflation_factor(X.values, i) for i in range(X.shape[1])]})
+    save_table("S1b_VIF_train_only", vif[vif.Variable != "const"].sort_values("VIF_train_only", ascending=False))
+
+    rows = []
+    for c in COV20:
+        piv = raw.pivot(index=C, columns=Y, values=c)
+        r = {"Variable": c}
+        for yr in range(2019, 2023):
+            both = piv[yr].notna() & piv[yr - 1].notna()
+            r[f"identical_{yr}_vs_{yr-1}_%"] = round(float((piv.loc[both, yr] == piv.loc[both, yr - 1]).mean() * 100), 1) if both.any() else np.nan
+        rows.append(r)
+    save_table("S1c_CarryForward_check", pd.DataFrame(rows))   # ~100% in 2022 => carry-forward artefact
+
+
+# ================================================================== STEP 2
+def step2(raw, args):
+    print("\nSTEP 2: holdout ladder (training-only preprocessing)")
+    frame = build_frame(raw, TRAIN_END, "leakfree")
+    fsets = feature_sets()
+    rows, spec, preds = [], [], {}
+    te_all = frame[frame[Y] >= TEST_START].dropna(subset=["X1_lag1"])
+    rows.append(result_row("M0_Persistence (lag-1)", te_all[TARGET], te_all["X1_lag1"], te_all[C], args.n_boot,
+                           n_features=0, n_train=0, n_test=len(te_all)))
+    for name, (cols, kind) in fsets.items():
+        tr, te = split_train_test(frame, cols)
+        params = rf_params(kind, args.n_trees)
+        model = fit_rf(tr[cols], tr[TARGET], params)
+        p = model.predict(te[cols])
+        extra = {}
+        w = weights_for(te, CTX.get("pop"))
+        if w is not None:
+            extra["Pop_weighted_RMSE"] = wrmse(te[TARGET], p, w)
+        rows.append(result_row(name, te[TARGET], p, te[C], args.n_boot, n_features=len(cols), n_train=len(tr), n_test=len(te), **extra))
+        spec.append(dict(Model=name, Algorithm="RandomForest", Outcome=TARGET, N_features=len(cols),
+                         Uses_outcome_lags=any("X1_" in c for c in cols), Uses_calendar_year=False,
+                         Train_period=f"{int(tr[Y].min())}-{TRAIN_END}", Evaluation_period=f"{TEST_START}-{LAST_OBS}",
+                         **{k: v for k, v in params.items()}, Features=", ".join(cols[:25]) + (" ..." if len(cols) > 25 else "")))
+        preds[name] = (te[[R, C, Y]].copy().assign(y=te[TARGET].values, pred=p), cols, model, te[cols])
+    CTX["holdout"] = preds
+    save_table("S2a_Holdout_ladder", pd.DataFrame(rows))
+    save_table("S2b_Table_S7_spec", pd.DataFrame(spec))
+
+    # effect of the old full-panel (leaky) preprocessing on holdout accuracy
+    leg = build_frame(raw, TRAIN_END, "legacy")
+    rows = []
+    for name in ["M2_cov19_SHAP_model", "M4_cov+lags_performance"]:
+        cols, kind = fsets[name]
+        for lab, fr in (("leak-free (train-only)", frame), ("legacy (full panel)", leg)):
+            tr, te = split_train_test(fr, cols)
+            p = fit_rf(tr[cols], tr[TARGET], rf_params(kind, args.n_trees)).predict(te[cols])
+            rows.append(result_row(f"{name} | {lab}", te[TARGET], p, te[C], args.n_boot))
+    save_table("S2c_Preprocessing_effect", pd.DataFrame(rows))
+
+
+# ================================================================== STEP 3
+def step3(raw, args):
+    print("\nSTEP 3: grouped CV vs shuffled CV; rolling-origin validation")
+    frame = build_frame(raw, TRAIN_END)
+    fsets = feature_sets()
+    rows = []
+    for name, (cols, kind) in fsets.items():
+        tr = frame[frame[Y] <= TRAIN_END].dropna(subset=cols).reset_index(drop=True)
+        X, y, g = tr[cols], tr[TARGET].values, tr[C].values
+        for scheme, splits in (("GroupKFold (by country)", list(GroupKFold(5).split(X, y, g))),
+                               ("Shuffled KFold (original)", list(KFold(5, shuffle=True, random_state=SEED).split(X)))):
+            oof = np.zeros(len(y))
+            for a, b in splits:
+                oof[b] = fit_rf(X.iloc[a], y[a], rf_params(kind, args.n_trees)).predict(X.iloc[b])
+            rows.append(result_row(name, y, oof, g, args.n_boot, Scheme=scheme))
+    save_table("S3a_CV_grouped_vs_shuffled", pd.DataFrame(rows))
+
+    rows, per = [], []
+    origins = list(range(2007, 2018, 3 if not args.fast else 5))
+    pooled = {k: ([], [], []) for k in ["M0_Persistence (lag-1)"] + list(fsets)}
+    for T in origins:
+        fr = build_frame(raw, T)
+        te0 = fr[(fr[Y] > T) & (fr[Y] <= T + 3)].dropna(subset=["X1_lag1"])
+        pooled["M0_Persistence (lag-1)"][0].append(te0[TARGET].values); pooled["M0_Persistence (lag-1)"][1].append(te0["X1_lag1"].values); pooled["M0_Persistence (lag-1)"][2].append(te0[C].values)
+        per.append(dict(Origin=T, Model="M0_Persistence (lag-1)", **metrics(te0[TARGET], te0["X1_lag1"]), n=len(te0)))
+        for name, (cols, kind) in fsets.items():
+            tr = fr[fr[Y] <= T].dropna(subset=cols)
+            te = fr[(fr[Y] > T) & (fr[Y] <= T + 3)].dropna(subset=cols)
+            if len(te) == 0:
+                continue
+            p = fit_rf(tr[cols], tr[TARGET], rf_params(kind, args.n_trees)).predict(te[cols])
+            pooled[name][0].append(te[TARGET].values); pooled[name][1].append(p); pooled[name][2].append(te[C].values)
+            per.append(dict(Origin=T, Model=name, **metrics(te[TARGET], p), n=len(te)))
+    for name, (ys, ps, gs) in pooled.items():
+        rows.append(result_row(name, np.concatenate(ys), np.concatenate(ps), np.concatenate(gs), args.n_boot,
+                               Scheme=f"Rolling origin {origins}, 3-yr blocks"))
+    save_table("S3b_RollingOrigin_pooled", pd.DataFrame(rows))
+    save_table("S3c_RollingOrigin_by_origin", pd.DataFrame(per))
+
+
+# ================================================================== STEP 4
+def domain_shares(imp, cols, drop_treatment=False):
+    s = pd.Series(imp, index=cols)
+    if drop_treatment:
+        s = s.drop([c for c in TREAT if c in s.index])
+    s = s / s.sum() * 100
+    return {d: float(s[[c for c in vs if c in s.index]].sum()) for d, vs in DOMAINS.items() if any(c in s.index for c in vs)}
+
+
+def group_perm(model, X, y, cols, n_rep, seed=SEED):
+    rng = np.random.default_rng(seed)
+    base = np.sqrt(mean_squared_error(y, model.predict(X)))
+    rows = []
+    for d, vs in DOMAINS.items():
+        vs = [c for c in vs if c in cols]
+        if not vs:
+            continue
+        deltas = []
+        for _ in range(n_rep):
+            Xp = X.copy()
+            perm = rng.permutation(len(Xp))
+            Xp[vs] = Xp[vs].values[perm]
+            deltas.append(np.sqrt(mean_squared_error(y, model.predict(Xp))) - base)
+        rows.append(dict(Domain=d, RMSE_increase_mean=float(np.mean(deltas)), RMSE_increase_sd=float(np.std(deltas))))
+    return pd.DataFrame(rows)
+
+
+def step4(raw, args):
+    import shap
+    print("\nSTEP 4: SHAP / permutation importance, full vs refit without treatment")
+    if "holdout" not in CTX:
+        step2(raw, args)
+    pop = CTX.get("pop")
+    out_dom, out_perm, out_reg, out_year = [], [], [], []
+    for name in ["M2_cov19_SHAP_model", "M3_cov_noTreatment (refit)"]:
+        meta, cols, model, Xte = CTX["holdout"][name]
+        sv = shap.TreeExplainer(model).shap_values(Xte, check_additivity=False)
+        w = weights_for(meta, pop)
+        imp = np.abs(sv).mean(0)
+        shares = domain_shares(imp, cols)
+        out_dom.append(dict(Model=name, Basis="unweighted", **shares))
+        if name.startswith("M2"):
+            out_dom.append(dict(Model=name + " (renormalised excl. treatment, NOT refit)", Basis="unweighted", **domain_shares(imp, cols, True)))
+        if w is not None:
+            out_dom.append(dict(Model=name, Basis="population-weighted", **domain_shares(np.average(np.abs(sv), axis=0, weights=w), cols)))
+        feat = pd.DataFrame({"Feature": cols, "Mean_abs_SHAP": imp, "Share_%": imp / imp.sum() * 100}).sort_values("Share_%", ascending=False)
+        feat.insert(1, "Label", feat["Feature"].map(LABELS))
+        save_table(f"S4_feat_{name[:2]}", feat)
+        out_perm.append(group_perm(model, Xte, meta["y"].values, cols, args.perm_rep).assign(Model=name))
+        for reg in sorted(meta[R].unique()):
+            m = (meta[R] == reg).values
+            out_reg.append(dict(Model=name, Region=reg, n=int(m.sum()), **domain_shares(np.abs(sv[m]).mean(0), cols)))
+            if name.startswith("M2"):
+                out_reg.append(dict(Model=name + " (renormalised excl. treatment)", Region=reg, n=int(m.sum()), **domain_shares(np.abs(sv[m]).mean(0), cols, True)))
+        ys = pd.DataFrame(sv, columns=cols).assign(Year=meta[Y].values).groupby("Year").mean()
+        yd = ys.diff().abs()
+        chg = pd.DataFrame({"Mean_SHAP_2021": ys.loc[2021], "Mean_SHAP_2022": ys.loc[2022],
+                            "Change_2022": ys.loc[2022] - ys.loc[2021],
+                            "Mean_abs_change_2019_2021": yd.loc[2019:2021].mean()})
+        chg["Ratio"] = chg["Change_2022"].abs() / chg["Mean_abs_change_2019_2021"]
+        chg["Sign_change"] = np.sign(ys.loc[2021]) != np.sign(ys.loc[2022])
+        out_year.append(chg.reset_index().rename(columns={"index": "Feature"}).assign(Model=name))
+    save_table("S4a_Domain_shares", pd.DataFrame(out_dom))
+    save_table("S4b_Perm_importance_domain", pd.concat(out_perm))
+    save_table("S4c_Region_domain_shares", pd.DataFrame(out_reg))
+    save_table("S4d_SHAP_2022_shift", pd.concat(out_year))
+
+
+# ================================================================== STEP 5
+VARIANTS = {"lags_only": dict(cov=False, year=False),
+            "lags_year (as in manuscript)": dict(cov=False, year=True),
+            "lags_cov_year (as in notebook)": dict(cov=True, year=True),
+            "lags_cov (no calendar year)": dict(cov=True, year=False)}
+
+
+def recursive_forecast(raw, origin, end_year, variant, n_trees):
+    spec = VARIANTS[variant]
+    df = prepare(raw, origin)
+    df = df[df[Y] <= origin].dropna(subset=[TARGET]).copy()
+    g = df.groupby(C)
+    df["X1_lag1"], df["X1_lag2"] = g[TARGET].shift(1), g[TARGET].shift(2)
+    cols = (COV20 if spec["cov"] else []) + ["X1_lag1", "X1_lag2"] + ([Y] if spec["year"] else [])
+    tr = df.dropna(subset=cols)
+    model = fit_rf(tr[cols], tr[TARGET], rf_params("proj", n_trees))
+    last = df[df[Y] == origin].set_index(C)
+    prev = df[df[Y] == origin - 1].set_index(C)
+    keep = last.index.intersection(prev.index)
+    last, prev = last.loc[keep], prev.loc[keep]
+    lag1, lag2, out = last[TARGET].values, prev[TARGET].values, []
+    for h in range(1, end_year - origin + 1):
+        Xh = pd.DataFrame(index=last.index)
+        if spec["cov"]:
+            for c in COV20:
+                Xh[c] = last[c].values            # covariates held at last observed value
+        Xh["X1_lag1"], Xh["X1_lag2"] = lag1, lag2
+        if spec["year"]:
+            Xh[Y] = origin + h
+        p = model.predict(Xh[cols])
+        out.append(pd.DataFrame({C: last.index, R: last[R].values, Y: origin + h, "h": h, "pred": p}))
+        lag2, lag1 = lag1, p
+    return pd.concat(out)
+
+
+def benchmark_forecast(raw, origin, end_year, window=10):
+    d = raw[(raw[Y] <= origin) & (raw[Y] > origin - window)].dropna(subset=[TARGET])
+    out = []
+    for c, gdf in d.groupby(C):
+        if (gdf[Y] == origin).sum() == 0 or len(gdf) < 4:
+            continue
+        slope = np.polyfit(gdf[Y], gdf[TARGET], 1)[0]
+        last = gdf.loc[gdf[Y] == origin, TARGET].iloc[0]
+        for h in range(1, end_year - origin + 1):
+            out.append((c, gdf[R].iloc[0], origin + h, h, last, last + slope * h))
+    b = pd.DataFrame(out, columns=[C, R, Y, "h", "Persistence", "Linear drift (10y)"])
+    return b.melt(id_vars=[C, R, Y, "h"], var_name="method", value_name="pred")
+
+
+def step5(raw, args):
+    print("\nSTEP 5: recursive backtest, prediction intervals, final forecast")
+    H = 18
+    origins = list(range(1998, 2022, 2 if args.fast else 1))
+    truth = raw.set_index([C, Y])[TARGET].rename("truth")
+    parts = []
+    for T in origins:
+        end = min(T + H, LAST_OBS)
+        fcs = [recursive_forecast(raw, T, end, v, args.n_trees).assign(method="RF " + v) for v in VARIANTS]
+        fcs.append(benchmark_forecast(raw, T, end))
+        parts.append(pd.concat(fcs).assign(origin=T))
+        print(f"  origin {T} done", end="\r")
+    bt = pd.concat(parts).merge(truth.reset_index(), on=[C, Y]).dropna(subset=["truth", "pred"])
+    bt["err"] = bt["truth"] - bt["pred"]
+    CTX["bt"] = bt
+
+    by_h = bt.groupby(["method", "h"]).agg(n=("err", "size"), RMSE=("err", lambda e: np.sqrt(np.mean(e ** 2))),
+                                           MAE=("err", lambda e: np.mean(np.abs(e))), Bias_truth_minus_pred=("err", "mean")).reset_index()
+    save_table("S5a_Backtest_by_horizon", by_h)
+    gm = bt.groupby(["method", "origin", "h"]).agg(gm_err=("err", "mean")).reset_index()
+    gm_h = gm.groupby(["method", "h"]).agg(n_origins=("gm_err", "size"), Global_mean_bias=("gm_err", "mean"),
+                                           Global_mean_RMSE=("gm_err", lambda e: np.sqrt(np.mean(e ** 2)))).reset_index()
+    save_table("S5b_Backtest_globalmean_err", gm_h)
+
+    # empirical prediction intervals: quantiles of signed backtest errors at each horizon
+    q = bt.groupby(["method", "h"])["err"].quantile([0.025, 0.975]).unstack().rename(columns={0.025: "q_lo", 0.975: "q_hi"}).reset_index()
+    cal_end = 2008
+    cal = bt[bt.origin <= cal_end].groupby(["method", "h"])["err"].quantile([0.025, 0.975]).unstack().rename(columns={0.025: "c_lo", 0.975: "c_hi"}).reset_index()
+    tst = bt[bt.origin > cal_end].merge(cal, on=["method", "h"])
+    tst["covered"] = (tst.err >= tst.c_lo) & (tst.err <= tst.c_hi)
+    tst["width"] = tst.c_hi - tst.c_lo
+    cov = tst.groupby(["method", "h"]).agg(n=("covered", "size"), Coverage_95=("covered", "mean"), Mean_width=("width", "mean")).reset_index()
+    save_table("S5c_Interval_coverage_check", cov)      # calibrate on origins <= 2008, test on later origins
+
+    # final forecasts from origin 2022
+    fin = [recursive_forecast(raw, LAST_OBS, 2040, v, args.n_trees).assign(method="RF " + v) for v in VARIANTS]
+    fin.append(benchmark_forecast(raw, LAST_OBS, 2040))
+    fin = pd.concat(fin).merge(q, on=["method", "h"], how="left")
+    fin[["q_lo", "q_hi"]] = fin.groupby(["method", C])[["q_lo", "q_hi"]].transform(lambda s: s.interpolate(limit_direction="both"))
+    fin["lo"], fin["hi"] = (fin.pred + fin.q_lo).clip(lower=0), (fin.pred + fin.q_hi).clip(lower=0)
+    CTX["final"] = fin
+    save_table("S5d_Forecast_country", fin[[C, R, Y, "h", "method", "pred", "lo", "hi"]])
+    agg = fin.groupby(["method", Y, "h"]).pred.mean().reset_index().merge(gm_h[["method", "h", "Global_mean_RMSE"]], on=["method", "h"], how="left")
+    agg["Global_mean_RMSE"] = agg.groupby("method")["Global_mean_RMSE"].transform(lambda s: s.interpolate(limit_direction="both"))
+    agg["approx_lo"], agg["approx_hi"] = agg.pred - 1.96 * agg.Global_mean_RMSE, agg.pred + 1.96 * agg.Global_mean_RMSE
+    save_table("S5e_Forecast_globalmean", agg)   # approx. interval = mean +/- 1.96 x backtest RMSE of the global mean
+
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    f, ax = plt.subplots(1, 2, figsize=(14, 5))
+    for m, d in by_h.groupby("method"):
+        ax[0].plot(d.h, d.RMSE, marker="o", label=m)
+    ax[0].set_xlabel("Forecast horizon (years)"); ax[0].set_ylabel("Backtest RMSE"); ax[0].legend(fontsize=7); ax[0].grid(alpha=.3)
+    for m, d in agg.groupby("method"):
+        ax[1].plot(d[Y], d.pred, label=m)
+    ax[1].set_xlabel("Year"); ax[1].set_ylabel("Unweighted global mean X1"); ax[1].grid(alpha=.3)
+    f.tight_layout(); f.savefig(OUT / "Fig_backtest_and_forecast.png", dpi=300); plt.close(f)
+
+
+# ================================================================== STEP 6
+def step6(raw, args):
+    print("\nSTEP 6: population weighting")
+    pop = CTX.get("pop")
+    if pop is None:
+        print("  no POP_FILE supplied: step skipped")
+        return
+    d = raw.dropna(subset=[TARGET]).merge(pop, on=[C, Y], how="left")
+    d["Population"] = d["Population"].fillna(d["Population"].median())
+    wm = lambda g: np.average(g[TARGET], weights=g["Population"])
+    glob = pd.DataFrame({"Unweighted": d.groupby(Y)[TARGET].mean(), "Population_weighted": d.groupby(Y).apply(wm)})
+    save_table("S6a_Global_trend_weighted", glob.reset_index())
+    reg = pd.DataFrame({"Unweighted": d.groupby([R, Y])[TARGET].mean(), "Population_weighted": d.groupby([R, Y]).apply(wm)})
+    save_table("S6b_Region_trend_weighted", reg.reset_index())
+    if "final" in CTX:
+        f = CTX["final"].merge(pop, on=[C, Y], how="left")
+        f["Population"] = f["Population"].fillna(f["Population"].median())
+        wf = f.groupby(["method", Y]).apply(lambda g: np.average(g.pred, weights=g.Population)).rename("Pop_weighted_mean")
+        uf = f.groupby(["method", Y]).pred.mean().rename("Unweighted_mean")
+        save_table("S6c_Forecast_weighted", pd.concat([uf, wf], axis=1).reset_index())
+
+
+# ================================================================== RUN
+class Args:
+    pass
+
+
+args = Args()
+args.fast = FAST
+args.n_trees, args.n_boot, args.perm_rep = (150, 150, 5) if FAST else (500, 1000, 20)
+
+raw = load_raw()
+print(f"Loaded {raw.shape}; countries={raw[C].nunique()}; years={raw[Y].min()}-{raw[Y].max()}")
+
+if POP_FILE:
+    CTX["pop"], unmatched = load_population(POP_FILE, raw[C].unique())
+    save_table("S0_Population_unmatched", pd.DataFrame({"Dataset_countries_without_population": unmatched}))
+
+all_steps = {1: step1, 2: step2, 3: step3, 4: step4, 5: step5, 6: step6}
+for s in STEPS:
+    all_steps[s](raw, args)
+
+import sklearn, shap
+env = pd.DataFrame({"Item": ["python", "numpy", "pandas", "scikit-learn", "shap", "seed", "n_trees", "n_boot (country-cluster)", "fast"],
+                    "Value": [sys.version.split()[0], np.__version__, pd.__version__, sklearn.__version__, shap.__version__,
+                              SEED, args.n_trees, args.n_boot, FAST]})
+save_table("Environment", env)
+save_table("Codebook", codebook())
+
+with pd.ExcelWriter(OUT / "Revision_Results.xlsx") as w:
+    for name, table in TABLES.items():
+        table.to_excel(w, sheet_name=name, index=False)
+
+print("\nDONE ->", OUT / "Revision_Results.xlsx")
